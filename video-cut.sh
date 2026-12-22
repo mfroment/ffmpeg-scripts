@@ -2,20 +2,28 @@
 
 # video-cut.sh
 #
-# Cuts a segment from a video between specified start and end times,
-# re-encoding only the portion from the start time to the nearest keyframe
-# (if needed) for accurate cutting, then stream-copying the rest for speed.
-# The audio is cut exactly to match the final video duration.
+# Cuts a segment from a video between specified start and end times, frame-accurately.
+# Only the stubs between start and the next keyframe, and between the last keyframe and end, are
+# re-encoded; everything in between is stream-copied, so the cost doesn't grow with the cut's length.
+# The audio is cut to match the final video duration. (Strategy and ffmpeg pitfalls: see below.)
 #
 # Usage: ./video-cut.sh <start> <end> <input> [<output>]
 #   <output> defaults to <input>_cut.<ext> if omitted
 #
-# Time formats accepted for <start> and <end>:
+# Time formats accepted for <start> and <end> (positions from the start of the video, as players show):
 #   123        plain seconds (integer or decimal, e.g. 88, 3.14)
 #   mm:ss      minutes and seconds (e.g. 1:30)
 #   hh:mm:ss   hours, minutes, seconds (e.g. 0:01:30)
 #   p/q        exact rational seconds (e.g. 30000/1001)
 #   fN         frame number, 0-indexed (e.g. f120). Note: for CFR videos only
+# The output holds the frames displayed in [start, end): the frame at <end> is excluded.
+#
+# Kept: the first video and the first audio track. Dropped: other tracks, subtitles, attachments
+# (see the note above the cutting section).
+#
+# Requires bash 4+, ffmpeg/ffprobe (written against 8.0), bc, awk.
+
+die() { echo "Error: $*" >&2; exit 1; }
 
 if [ "$#" -lt 3 ] || [ "$#" -gt 4 ]; then
     echo "Usage: $0 start_time end_time input [output]"
@@ -25,13 +33,16 @@ fi
 start_arg=$1
 end_arg=$2
 input_file=$3
+[ -f "$input_file" ] || die "input file '$input_file' not found."
+# Intermediate files are written in the input's container (= extension): concatenating parts of a
+# different container than the source caused glitches.
+ext="${input_file##*.}"
 if [ "$#" -eq 4 ]; then
     output_file=$4
 else
-    base="${input_file%.*}"
-    ext="${input_file##*.}"
-    output_file="${base}_cut.${ext}"
+    output_file="${input_file%.*}_cut.${ext}"
 fi
+[ "$(realpath -m -- "$output_file")" = "$(realpath -m -- "$input_file")" ] && die "output would overwrite the input."
 
 # Ensure bc output always has a leading zero before the decimal point.
 # bc outputs ".333" for values < 1; ffmpeg 6.x rejects that format.
@@ -39,154 +50,397 @@ fix_leading_zero() {
     sed 's/^\./0./;s/^-\./-0./'
 }
 
-# Evaluate a bc expression and round the result to the nearest millisecond.
-calc_ms() {
-    echo "scale=3; ($(echo "scale=10; $1" | bc) + 0.0005) / 1" | bc | fix_leading_zero
+# Evaluate a bc expression to microseconds (ffmpeg's own time resolution). bc truncates, so the
+# result is at most 1µs early, far inside the 0.5ms boundary margin used everywhere below.
+# (Don't round to milliseconds: at 60fps, f1 = 0.016667s would become 0.017s, past frame 1.)
+calc_time() {
+    echo "scale=6; $1" | bc | fix_leading_zero
 }
 
-# Get fps as a raw fraction string "num/den" (e.g. "30000/1001" or "25/1").
-get_fps_fraction() {
-    ffprobe -v error -select_streams v:0 \
-        -show_entries stream=r_frame_rate \
-        -of default=nw=1:nokey=1 "$1"
+# First value of a stream field. "head -n1" matters: for MPEG-TS, ffprobe lists each stream twice
+# (under its program and under the streams), which would give "hevc\nhevc".
+probe_stream() {
+    ffprobe -v error -select_streams "$1" -show_entries "stream=$2" -of default=nw=1:nk=1 "$input_file" | head -n1
 }
 
-# Cache fps fraction upfront — used by convert_to_seconds for fN inputs.
-# Only fetched once even if both start and end are frame numbers.
-fps_frac=$(get_fps_fraction "$input_file")
+# Frame rate as "num/den" (e.g. "30000/1001"): used for fN inputs and the half-frame margin.
+fps_frac=$(probe_stream v:0 r_frame_rate)
 fps_num="${fps_frac%%/*}"
 fps_den="${fps_frac##*/}"
 if [[ -z "$fps_den" || "$fps_den" == "$fps_frac" ]]; then fps_den=1; fi
 
 # Convert a time argument to decimal seconds.
 convert_to_seconds() {
-    local input="$1"
+    local input="$1" n='[0-9]+([.][0-9]+)?'
 
     # ---- fN: frame number ----
     if [[ "$input" =~ ^f([0-9]+)$ ]]; then
         local frame="${BASH_REMATCH[1]}"
-        if [[ -z "$fps_frac" ]]; then
+        if ! [[ "$fps_num" =~ ^[1-9][0-9]*$ ]]; then
             echo "Error: could not read frame rate from '$input_file'." >&2; exit 1
         fi
-        calc_ms "$frame * $fps_den / $fps_num"
+        calc_time "$frame * $fps_den / $fps_num"
         return
     fi
 
     # ---- p/q: exact rational seconds ----
-    if [[ "$input" =~ ^([0-9]+)/([0-9]+)$ ]]; then
-        local p="${BASH_REMATCH[1]}" q="${BASH_REMATCH[2]}"
-        calc_ms "$p / $q"
+    if [[ "$input" =~ ^([0-9]+)/([1-9][0-9]*)$ ]]; then
+        calc_time "${BASH_REMATCH[1]} / ${BASH_REMATCH[2]}"
         return
     fi
 
     # ---- hh:mm:ss, mm:ss, or plain seconds ----
-    local -a parts
-    IFS=: read -r -a parts <<< "$input"
-    case "${#parts[@]}" in
-        1) echo "${parts[0]}" ;;
-        2) echo "${parts[0]} * 60 + ${parts[1]}" | bc ;;
-        3) echo "${parts[0]} * 3600 + ${parts[1]} * 60 + ${parts[2]}" | bc ;;
-        *) echo "Invalid time format: '$input'" >&2; exit 1 ;;
-    esac
+    if [[ "$input" =~ ^$n$ ]]; then echo "$input"
+    elif [[ "$input" =~ ^([0-9]+):($n)$ ]]; then
+        echo "${BASH_REMATCH[1]} * 60 + ${BASH_REMATCH[2]}" | bc | fix_leading_zero
+    elif [[ "$input" =~ ^([0-9]+):([0-9]+):($n)$ ]]; then
+        echo "${BASH_REMATCH[1]} * 3600 + ${BASH_REMATCH[2]} * 60 + ${BASH_REMATCH[3]}" | bc | fix_leading_zero
+    else
+        echo "Error: invalid time format: '$input'" >&2; exit 1
+    fi
 }
 
-# Parse start/end times
-start_time=$(convert_to_seconds "$start_arg")
-end_time=$(convert_to_seconds "$end_arg")
+# Parse start/end times (exit inside $(...) only leaves the subshell: check the result)
+start_time=$(convert_to_seconds "$start_arg") || exit 1
+end_time=$(convert_to_seconds "$end_arg") || exit 1
 
 # Guard against empty or inverted range
-is_empty=$(echo "$end_time <= $start_time" | bc -l)
-if [ "$is_empty" -eq 1 ]; then
-    echo "Error: end time ($end_arg) must be strictly greater than start time ($start_arg)." >&2
-    exit 1
+if [ "$(echo "$end_time <= $start_time" | bc -l)" -eq 1 ]; then
+    die "end time ($end_arg) must be strictly greater than start time ($start_arg)."
 fi
 
-# Get the video codec name, bit rate, and time base from the original video
-video_info=$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,bit_rate,time_base -of default=nw=1 "$input_file")
-src_codec=$(echo "$video_info" | grep -oP 'codec_name=\K.*')
-time_base=$(echo "$video_info" | grep -oP 'time_base=\K.*' | cut -d'/' -f2)
+# Video codec and time base ("num/den"; usually 1/N, but not necessarily).
+src_codec=$(probe_stream v:0 codec_name)
+[ -n "$src_codec" ] && [ "$src_codec" != "N/A" ] || die "no video stream in '$input_file'."
+tb_frac=$(probe_stream v:0 time_base)
+tb_num="${tb_frac%%/*}" tb_den="${tb_frac##*/}"
+has_audio=0
+[ -n "$(probe_stream a:0 codec_name)" ] && has_audio=1
 
-# Prefer libsvtav1 over the reference libaom-av1 (which crawls at ~0.003x). Cap it with
-# lookahead=0:lp=4: uncapped, its per-thread buffers peak ~5GB at 4K (enough to crash WSL);
-# capped, the footprint is resolution-bound (~2GB). libsvtav1 only; other encoders get no opts.
+# Re-encoder for the stubs: the source codec's default encoder (hevc → libx265, h264 → libx264...)
+# at -crf 18, except:
+# - av1: prefer libsvtav1 over the reference libaom-av1 (which crawls at ~0.003x). Cap it with
+#   lookahead=0:lp=4: uncapped, its per-thread buffers peak ~5GB at 4K (enough to crash WSL);
+#   capped, the footprint is resolution-bound (~2GB).
+# - vp9: libvpx only honours -crf as constant quality with -b:v 0 (otherwise CRF is capped by a
+#   default bitrate).
+# Encoders without -crf (e.g. prores, mpeg2video) ignore it and use their defaults.
 case "$src_codec" in
     av1) video_encoder="libsvtav1"; enc_opts=(-svtav1-params "lookahead=0:lp=4") ;;
+    vp9) video_encoder="libvpx-vp9"; enc_opts=(-b:v 0) ;;
     *) video_encoder="$src_codec"; enc_opts=() ;;
 esac
+# The mp4/mov muxer otherwise picks its own track timescale for the stubs; using the source's keeps
+# the parts' timestamps on the same grid, so the concat doesn't rescale (and round) them.
+# (-strict -2 allows experimental encoders, kept from earlier versions.)
+mux_opts=(-strict -2)
+[[ "${ext,,}" =~ ^(mp4|mov|m4v)$ ]] && mux_opts+=(-video_track_timescale "$tb_den")
 
-# Find the next keyframe time after the provided start time.
-# pkt_dts_time returns N/A for some containers (e.g. mkv/Constrained Baseline),
-# so fall back to best_effort_timestamp_time if needed.
-keyframe_time=$(ffprobe -read_intervals "${start_time}%+60" -select_streams v -show_frames -skip_frame nokey -show_entries "frame=pkt_dts_time,pict_type" -of csv -v quiet -i "$input_file" | grep ",I" | awk -F',' -v st="$start_time" '$2 != "N/A" && $2 > st {print $2; exit}')
 
-if [ -z "$keyframe_time" ]; then
-    keyframe_time=$(ffprobe -read_intervals "${start_time}%+60" -select_streams v -show_frames -skip_frame nokey -show_entries "frame=best_effort_timestamp_time,pict_type" -of csv -v quiet -i "$input_file" | grep ",I" | awk -F',' -v st="$start_time" '$2 > st {print $2; exit}')
+# ---------------------------------------------------------------------------------------------------
+# Strategy: only the stubs that cannot be stream-copied are re-encoded.
+#
+#   start        K1                                  K2      end
+#     |--- head --|============ stream copy ===========|-tail--|
+#     re-encoded                                       re-encoded
+#
+#   K1 = first keyframe displayed at/after start, K2 = last keyframe displayed at/before end.
+#   The copy holds every packet *displayed* in [K1, T), where T is the earliest display time among
+#   the packets decoded from K2 on (T = K2 for closed GOPs; a bit earlier for open GOPs, whose RASL
+#   frames display before K2 but need it to decode). The tail stub re-encodes [T, end).
+#
+# ffmpeg pitfalls this avoids (all hit on B-frame / open-GOP sources such as iPhone HEVC):
+#   - Decoded frames' pkt_dts_time lags their real PTS by the decoder delay: keyframes are located from
+#     the demuxed packets' K flag and PTS instead (no decoding needed, fast).
+#   - The mp4 demuxer seeks by DTS (decode time), which precedes the PTS: "-ss X" can land on a keyframe
+#     *displayed after* X, and the frames in between are lost (undecodable leading frames), even with
+#     accurate seeking. So every seek targets the DTS of a keyframe displayed at/before the wanted time.
+#   - In stream copy, output -ss/-to also compare DTS, so a keyframe exactly at the seek point is
+#     dropped (even "-ss 0" loses the first GOP). The copy instead selects packets by PTS with the
+#     noise bitstream filter, independent of -ss/-to semantics.
+#   - Timestamps are rounded differently by ffprobe (6 decimals), ffmpeg (microseconds) and the stream
+#     time base, so no boundary is compared for exact equality: margins of half a frame / 0.5 ms
+#     (a frame within the margin of a boundary counts as being *at* it).
+#
+# Two timelines: ffprobe, filters and bitstream filters see raw timestamps, while ffmpeg's -ss/-to are
+# positions from the file's start_time (ffmpeg adds it to -ss). They only coincide when start_time is
+# 0 (usual for mp4/mkv, not for MPEG-TS, e.g. 1.4s). Everything below works on raw timestamps (*_abs,
+# *_pts, *_dts); pos() converts to an -ss/-to position.
+#
+# Seeks are always fast demuxer seeks (input -ss) straight to the needed keyframe; at most one GOP is
+# decoded beyond each stub. If the demuxer snaps to an earlier keyframe (e.g. sparse mkv cues), the
+# result is still exact, just slower.
+# ---------------------------------------------------------------------------------------------------
+
+# Half a frame: margin between frames (e.g. to keep a keyframe out of the stub before it).
+# Falls back to 5ms if the frame rate is unknown (0/0).
+if [[ "$fps_num" =~ ^[1-9][0-9]*$ ]]; then
+    half_frame=$(echo "scale=10; $fps_den / ($fps_num * 2)" | bc | fix_leading_zero)
+else
+    half_frame=0.005
+fi
+# Rounding margin for timestamps that should be equal (well below any frame interval).
+eps=0.0005
+
+# bc helpers: lt a b → true if a < b; add EXPR → value of the expression
+lt() { [ "$(echo "$1 < $2" | bc -l)" -eq 1 ]; }
+add() { echo "scale=10; $*" | bc -l | fix_leading_zero; }
+
+# File start offset (raw timestamp of position 0)
+st0=$(ffprobe -v error -show_entries format=start_time -of default=nw=1:nk=1 "$input_file" | head -n1)
+[[ "$st0" =~ ^-?[0-9]+([.][0-9]+)?$ ]] || st0=0
+start_abs=$(add "$start_time + $st0")
+end_abs=$(add "$end_time + $st0")
+# Raw end of the file (container duration; may be unknown). Bounds the packet searches below, and
+# catches a start past the end early, before any probing.
+dur=$(ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 "$input_file" | head -n1)
+if [[ "$dur" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+    dur_abs=$(add "$dur + $st0")
+    lt "$start_abs" "$dur_abs" || die "start time ($start_arg) is past the end of the video."
+else
+    dur_abs=""
 fi
 
-if [ -z "$keyframe_time" ]; then
-    echo "No keyframe found."
-    exit 1
+# Raw timestamp → -ss/-to position (clamped at 0: before the start means from the start)
+pos() { local p; p=$(add "$1 - $st0"); lt "$p" 0 && p=0; echo "$p"; }
+
+# Temp files go in a private directory next to the output (same filesystem, and not the current
+# directory, which may be anywhere); removed on exit, whatever happens.
+tmpdir=$(mktemp -d "$(dirname -- "$output_file")/.video-cut.XXXXXX") || die "cannot create a temp directory."
+trap 'rm -rf -- "$tmpdir"' EXIT
+temp_head="$tmpdir/head.$ext"
+temp_mid="$tmpdir/mid.$ext"
+temp_tail="$tmpdir/tail.$ext"
+temp_video="$tmpdir/video.$ext"
+temp_audio="$tmpdir/audio.$ext"
+temp_list="$tmpdir/list.txt"
+
+# List video packets as "pts dts flags" in decode order (file order), for the raw-timestamp window
+# [from, to], or the whole file if from is empty. DTS replaced by PTS when N/A (some mkv packets);
+# packets without PTS are skipped (can't be placed on the display timeline).
+probe_packets() {
+    local -a iv=()
+    [ -n "$1" ] && iv=(-read_intervals "$1%$2")
+    ffprobe -v quiet "${iv[@]}" -select_streams v:0 -show_packets \
+        -show_entries packet=pts_time,dts_time,flags -of csv=p=0 -i "$input_file" |
+        awk -F',' '$1 != "N/A" { print $1, ($2 != "N/A" ? $2 : $1), $3 }'
+}
+
+# Probe packets around raw time $1, widening the window until the awk program $2 (given -v t=$1)
+# prints something. Windows of ±60s, then ±600s, cover any sane GOP length; the last resort scans the
+# whole file, which is slow on multi-hour files (mkv has no packet index: the whole file is read).
+# So stop widening once the side(s) of t the search depends on ($3: "after" = forward only,
+# "before" = both, as those need a packet after t too) are already covered up to the file's ends:
+# e.g. "no keyframe after a start in the last GOP" must not trigger a full scan.
+probe_around() {
+    local t=$1 prog=$2 dir=$3 out w from to
+    for w in 60 600 ""; do
+        if [ -n "$w" ]; then
+            from=$(add "$t - $w") to=$(add "$t + $w")
+            out=$(probe_packets "$from" "$to" | awk -v t="$t" -v e="$eps" "$prog")
+        else
+            out=$(probe_packets | awk -v t="$t" -v e="$eps" "$prog")
+        fi
+        [ -n "$out" ] && { echo "$out"; return; }
+        [ -n "$w" ] && [ -n "$dur_abs" ] || continue
+        lt "$to" "$dur_abs" && continue     # forward side not covered yet: widen
+        [ "$dir" = "after" ] && return      # forward side covered to the end: nothing there
+        lt "$st0" "$from" || return         # both sides covered: the whole file was seen
+    done
+}
+
+# awk programs over probe_packets output ($1 pts, $2 dts, $3 flags; t = target time, e = eps).
+# "Before t" searches require a packet displayed after t, proving the window really covers t
+# (otherwise a later keyframe could be missed and the window should be widened).
+# Last keyframe displayed at/before t: "pts dts"
+AWK_KF_AT_OR_BEFORE='$3 ~ /K/ && $1 <= t + e { p = $1; d = $2 } $1 > t + e { seen = 1 }
+    END { if (p != "" && seen) print p, d }'
+# Keyframes displayed at/before t, latest first: "pts dts" lines. Capped at 20 candidates (only
+# H.264 open-GOP sources need more than the first, see is_splice_point).
+AWK_KFS_AT_OR_BEFORE='$3 ~ /K/ && $1 <= t + e { p[n++] = $1 " " $2 } $1 > t + e { seen = 1 }
+    END { if (seen) for (i = n - 1; i >= 0 && i >= n - 20; i--) print p[i] }'
+# Keyframes displayed at/after t, earliest first (max 20): "pts dts" lines
+AWK_KFS_AT_OR_AFTER='$3 ~ /K/ && $1 >= t - e { print $1, $2; if (++n >= 20) exit }'
+# Number of frames displayed in [t, u)
+AWK_COUNT_IN='$1 >= t - e && $1 < u - e { n++ } END { print n + 0 }'
+# T for the keyframe displayed at t: the earliest display time among the packets from it on, in
+# decode order. Leading frames follow their keyframe closely in decode order: 64 packets is ample.
+AWK_T_FROM_KF='$3 ~ /K/ && $1 >= t - e && $1 <= t + e { on = 1; m = $1 } on && $1 < m { m = $1 }
+    on && ++n > 64 { exit } END { if (on) print m }'
+# Last display time in the window
+AWK_LAST_PTS='$1 > m { m = $1 } END { if (m != "") print m }'
+
+# Can the copy start at this keyframe (pts $1, dts $2)? H.264 marks open-GOP recovery-point I-frames
+# as keyframes too, but splicing onto a non-IDR picture after foreign frames breaks the decoder's
+# picture order (POC) derivation → frames output backwards/duplicated. So for H.264, only IDR frames
+# (NAL type 5) qualify; read the NAL types of that one packet (no decoding). HEVC CRA frames are fine:
+# the parameter-set change at the join starts a new coded video sequence.
+# If none of the 20 candidates qualifies (H.264 open-GOP sources with rare IDRs), the range is
+# re-encoded whole: correct, but slow on long ranges.
+is_splice_point() {
+    [ "$src_codec" != "h264" ] && return 0
+    # The demuxer may land on an earlier keyframe (mkv seeks by PTS cues): scan up to this one's PTS.
+    # trace_headers prints a packet's "Packet: ... pts N" line (in time base units), then its NAL units.
+    ffmpeg -v info -nostats -ss "$(pos "$(add "$2 + $eps")")" -to "$(pos "$(add "$1 + 1")")" -copyts \
+        -i "$input_file" -map 0:v:0 -c copy -bsf:v trace_headers -f null - 2>&1 |
+        awk -v t="$1" -v tbn="$tb_num" -v tbd="$tb_den" -v e="$eps" '
+            /Packet:/ { if (cur) exit
+                        match($0, /pts -?[0-9]+/); p = substr($0, RSTART + 4, RLENGTH - 4) * tbn / tbd
+                        cur = (p >= t - e && p <= t + e); next }
+            /nal_unit_type/ { if (cur && $NF == 5) idr = 1 }
+            END { exit !(cur && idr) }'
+}
+
+# First candidate ("pts dts" lines on stdin) that is a splice point.
+first_splice_point() {
+    local p d
+    while read -r p d; do is_splice_point "$p" "$d" && { echo "$p $d"; return; }; done
+}
+
+# Re-encode the frames displayed in raw [a, b) into $3.
+# - Seeks (fast) to the DTS of the last keyframe displayed at/before a (+eps: ffprobe's 6-decimal DTS
+#   may be a hair below the real one, and the demuxer would then pick the keyframe before).
+# - -noaccurate_seek: ffmpeg's accurate seek would drop decoded frames before the seek point by its own
+#   rules; the trim filter does the selection instead, on raw timestamps thanks to -copyts.
+# - trim bounds are shifted by -eps so a frame within eps of a bound counts as at it (start included,
+#   end excluded), as in the awk programs; then setpts rebases the stub to 0.
+# - -fps_mode passthrough keeps the source frame timing (VFR-safe: no duplicated/dropped frames).
+reencode() {
+    local a=$1 b=$2 out=$3 k0_pts k0_dts seek
+    read -r k0_pts k0_dts < <(probe_around "$a" "$AWK_KF_AT_OR_BEFORE" before)
+    if [ -z "$k0_pts" ]; then seek=0; else seek=$(pos "$(add "$k0_dts + $eps")"); fi
+    ffmpeg -y -noaccurate_seek -ss "$seek" -copyts -i "$input_file" -map 0:v:0 \
+        -vf "trim=start=$(add "$a - $eps"):end=$(add "$b - $eps"),setpts=PTS-STARTPTS" -fps_mode passthrough \
+        -c:v "$video_encoder" "${enc_opts[@]}" -crf 18 "${stub_opts[@]}" -an "${mux_opts[@]}" "$out" ||
+        die "re-encoding [$a, $b) failed."
+}
+
+# H.264/HEVC in mp4/mov/mkv store their parameter sets (SPS/PPS, + VPS for HEVC) once, in the header
+# (avc1/hvc1; mkv: CodecPrivate). A concat keeps only the first part's header, so frames from the
+# other parts would be decoded with the wrong parameter sets (re-encoder's vs. camera's) →
+# corrupt/stuttering output. So, only when parts are joined, carry them in-band on every keyframe:
+# the copied part converts with *_mp4toannexb (a no-op on sources already in-band, e.g. MPEG-TS);
+# the encoder's output is already Annex B (the same filter would do nothing), so its headers are
+# repeated with dump_extra. In mp4/mov, also switch to the sample entry that allows in-band parameter
+# sets (avc3/hev1). Caveat: Apple players (QuickTime, iOS) may refuse hev1; others play it fine.
+stub_opts=() mid_bsf="" tag_opts=()
+join_tag_opts=() join_stub_opts=() join_mid_bsf=""
+case "$src_codec" in
+    hevc) join_mid_bsf=",hevc_mp4toannexb" ;;
+    h264) join_mid_bsf=",h264_mp4toannexb" ;;
+esac
+if [ -n "$join_mid_bsf" ]; then
+    if [[ "${ext,,}" =~ ^(mp4|mov|m4v)$ ]]; then
+        case "$src_codec" in hevc) join_tag_opts=(-tag:v hev1) ;; h264) join_tag_opts=(-tag:v avc3) ;; esac
+    fi
+    join_stub_opts=(-bsf:v dump_extra=freq=keyframe "${join_tag_opts[@]}")
 fi
 
-# Intermediate files need to be created with the same container (= extension) otherwise there can
-# be glitches when concatenating them later
-ext="${input_file##*.}"
+# ---- Locate K1, K2, T (raw timestamps) ----
+read -r k1_pts k1_dts < <(probe_around "$start_abs" "$AWK_KFS_AT_OR_AFTER" after | first_splice_point)
 
-# Create temp files names with the appropriate extension
-temp1="___temp1_$$.$ext"
-temp2="___temp2_$$.$ext"
-temp_video="___temp_video_$$.$ext"
-temp_audio="___temp_audio_$$.$ext"
-temp_list="___temp_list_$$.txt"
+end_is_eof=0 tail_from=""
+# (Probed around min(end, file end): an end far past the file would otherwise find no packets.)
+last_t=$end_abs; [ -n "$dur_abs" ] && lt "$dur_abs" "$end_abs" && last_t=$dur_abs
+last_pts=$(probe_around "$last_t" "$AWK_LAST_PTS" before)
+if [ -z "$last_pts" ]; then
+    die "could not read video packets from '$input_file'."
+elif ! lt "$start_abs" "$last_pts" && [ -z "$k1_pts" ]; then
+    die "start time ($start_arg) is past the last video frame."
+elif lt "$last_pts" "$end_abs"; then
+    end_is_eof=1    # end is past the last frame: copy through to EOF, no tail stub
+else
+    read -r k2_pts k2_dts < <(probe_around "$end_abs" "$AWK_KFS_AT_OR_BEFORE" before | first_splice_point)
+    [ -n "$k2_pts" ] && tail_from=$(probe_around "$k2_pts" "$AWK_T_FROM_KF" after)
+fi
 
-# Re-encode the small portion from the start time to the nearest keyframe,
-# then stream-copy the rest. If the end time falls before the keyframe,
-# re-encode the whole range in one pass instead.
+# Decide: copy needs K1 < end and (EOF, or K1 < T so the copied part is non-empty).
+use_copy=0
+if [ -n "$k1_pts" ] && lt "$k1_pts" "$(add "$end_abs - $half_frame")"; then
+    if [ "$end_is_eof" -eq 1 ]; then
+        use_copy=1
+    elif [ -n "$tail_from" ] && lt "$(add "$k1_pts + $half_frame")" "$tail_from"; then
+        use_copy=1
+    fi
+fi
+
+# Re-encode only the stubs, stream-copy the rest. If the range has no copyable span (shorter than
+# about one GOP), re-encode it whole.
 #
 # Each step maps only the stream it needs (-map 0:v:0 / 0:a:0). Otherwise ffmpeg's default selection
 # pulls in the subtitle track and transcodes a full-length webvtt→ass next to an input-seeked
 # sub-second window, flooding the decoder and ballooning to tens of GB (WSL crash). Subs/attachments dropped.
 # TODO: optionally carry them into the output when present — subtitles cut+shifted, attachments copied as-is.
-if [ "$(echo "$end_time <= $keyframe_time" | bc -l)" -eq 1 ]; then
-    # Entire range is within one GOP: re-encode from start to end.
-    ffmpeg -y -ss "$start_time" -to "$end_time" -i "$input_file" -map 0:v:0 -c:v "$video_encoder" "${enc_opts[@]}" -crf 18 -an -strict -2 -video_track_timescale "$time_base" "$temp_video"
+if [ "$use_copy" -eq 0 ]; then
+    reencode "$start_abs" "$end_abs" "$temp_video"
 else
-    # General case: re-encode start→just before the keyframe, stream-copy keyframe→end, concat.
-    # The copy owns the keyframe, so the stub stops half a frame short of it — otherwise the
-    # keyframe lands in both halves and is duplicated at the join.
-    half_frame=$(echo "scale=10; $fps_den / ($fps_num * 2)" | bc | fix_leading_zero)
-    stub_end=$(echo "$keyframe_time - $half_frame" | bc -l | fix_leading_zero)
+    parts=()
+    # A stub is made only if frames are displayed in its range: e.g. mkv's first frame can sit at
+    # 0.044s, so "start 0" vs K1 = 0.044 would otherwise give an empty head file, which breaks the concat.
+    need_head=0 need_tail=0
+    if lt "$(add "$start_abs + $half_frame")" "$k1_pts"; then
+        n=$(probe_packets "$(add "$start_abs - 1")" "$(add "$k1_pts + 1")" |
+            awk -v t="$start_abs" -v u="$k1_pts" -v e="$eps" "$AWK_COUNT_IN")
+        [ "$n" -gt 0 ] && need_head=1
+    fi
+    if [ "$end_is_eof" -eq 0 ] && lt "$(add "$tail_from + $half_frame")" "$end_abs"; then
+        n=$(probe_packets "$(add "$tail_from - 1")" "$(add "$end_abs + 1")" |
+            awk -v t="$tail_from" -v u="$end_abs" -v e="$eps" "$AWK_COUNT_IN")
+        [ "$n" -gt 0 ] && need_tail=1
+    fi
+    if [ $((need_head + need_tail)) -gt 0 ]; then
+        stub_opts=("${join_stub_opts[@]}") mid_bsf="$join_mid_bsf" tag_opts=("${join_tag_opts[@]}")
+    fi
 
-    # Tail stream-copy (keyframe→end) via HYBRID seek: a pure input seek relies on mkv cues, which
-    # DASH/YouTube files leave sparse, so it can snap to an earlier keyframe and splice the wrong GOP.
-    # Instead, fast input pre-seek to ~15s before, then an output seek that scans forward linearly to
-    # the exact keyframe (cue-independent). Output -ss/-to are offset by copy_seek; no -copyts keeps
-    # temp2 zero-based (identical to the original), so the concat join stays glitch-free.
-    copy_seek=$(echo "$keyframe_time - 15" | bc -l)
-    if [ "$(echo "$copy_seek < 0" | bc -l)" -eq 1 ]; then copy_seek=0; fi
-    copy_seek=$(echo "$copy_seek" | fix_leading_zero)
-    copy_ss=$(echo "$keyframe_time - $copy_seek" | bc -l | fix_leading_zero)
-    copy_to=$(echo "$end_time - $copy_seek" | bc -l | fix_leading_zero)
+    [ "$need_head" -eq 1 ] && { reencode "$start_abs" "$k1_pts" "$temp_head"; parts+=("$temp_head"); }
 
-    if [ "$(echo "$stub_end <= $start_time" | bc -l)" -eq 1 ]; then
-        # start_time is within one frame of the keyframe: the desired first frame *is* the
-        # keyframe, so skip the re-encoded stub and stream-copy straight from it.
-        ffmpeg -y -ss "$copy_seek" -i "$input_file" -map 0:v:0 -ss "$copy_ss" -to "$copy_to" -c:v copy -an "$temp_video"
+    # Middle: fast seek to K1's DTS (+eps, as in reencode); with -copyts the bitstream filters see raw
+    # timestamps. noise drops every packet displayed outside [K1, T) (with half-frame margins): the
+    # previous GOP's packets if the demuxer snapped earlier, K1's open-GOP leading frames, and K2's
+    # GOP on. setts then rebases so K1 displays at 0; DTS is shifted by the same STARTPTS (not STARTDTS)
+    # on purpose, to keep each packet's PTS-DTS reorder offset (K1's DTS becomes slightly negative,
+    # as in the source).
+    # Input -to stops reading soon after K2: everything kept is decoded before K2, and B-frame reorder
+    # delays are far below the 2s margin.
+    drop="lt(pts*tb\\,$(add "$k1_pts - $half_frame"))"
+    to_opts=()
+    if [ "$end_is_eof" -eq 0 ]; then
+        drop+="+gte(pts*tb\\,$(add "$tail_from - $half_frame"))"
+        to_opts=(-to "$(pos "$(add "$k2_pts + 2")")")
+    fi
+    ffmpeg -y -ss "$(pos "$(add "$k1_dts + $eps")")" "${to_opts[@]}" -copyts -i "$input_file" -map 0:v:0 \
+        -c:v copy -bsf:v "noise=drop=$drop,setts=pts=PTS-STARTPTS:dts=DTS-STARTPTS$mid_bsf" \
+        "${tag_opts[@]}" -an "$temp_mid" || die "stream-copying the middle part failed."
+    parts+=("$temp_mid")
+
+    [ "$need_tail" -eq 1 ] && { reencode "$tail_from" "$end_abs" "$temp_tail"; parts+=("$temp_tail"); }
+
+    if [ "${#parts[@]}" -eq 1 ]; then
+        mv -- "${parts[0]}" "$temp_video"
     else
-        ffmpeg -y -ss "$start_time" -to "$stub_end" -i "$input_file" -map 0:v:0 -c:v "$video_encoder" "${enc_opts[@]}" -crf 18 -an -strict -2 -video_track_timescale "$time_base" "$temp1"
-        ffmpeg -y -ss "$copy_seek" -i "$input_file" -map 0:v:0 -ss "$copy_ss" -to "$copy_to" -c:v copy -an "$temp2"
-        echo -e "file '$temp1'\nfile '$temp2'" > "$temp_list"
-        ffmpeg -y -f concat -safe 0 -i "$temp_list" -c copy -copyts "$temp_video"
-        rm "$temp1" "$temp2" "$temp_list"
+        # Bare file names: the concat demuxer resolves them relative to the list's directory.
+        for p in "${parts[@]}"; do echo "file '$(basename -- "$p")'"; done > "$temp_list"
+        ffmpeg -y -f concat -safe 0 -i "$temp_list" -c copy "${tag_opts[@]}" "$temp_video" ||
+            die "joining the parts failed."
     fi
 fi
 
-# Cut the audio (exactly at start with exact duration)
-video_duration=$(ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "$temp_video")
-ffmpeg -y -i "$input_file" -map 0:a:0 -ss "$start_time" -t "$video_duration" -vn -c:a copy "$temp_audio"
+if [ "$has_audio" -eq 1 ]; then
+    # Cut the audio: start at start_time, same duration as the video (stream copy: starts on the first
+    # packet at/after start, so the offset is under one audio frame, e.g. 21ms for AAC). Positions,
+    # not raw timestamps: ffmpeg handles start_time here. Hybrid seek, as fast as an input seek: input
+    # pre-seek to 5s before, then an output seek over the remaining 5s (audio packets are all
+    # keyframes). At start 0 there is no output seek at all: it compares DTS, and would drop the
+    # encoder-priming packets, which have negative timestamps (AAC: 2 packets, marked to be skipped).
+    video_duration=$(ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 "$temp_video")
+    audio_seek=$(add "$start_time - 5"); lt "$audio_seek" 0 && audio_seek=0
+    audio_ss=$(add "$start_time - $audio_seek")
+    ss_opts=(); lt 0 "$audio_ss" && ss_opts=(-ss "$audio_ss")
+    ffmpeg -y -ss "$audio_seek" -i "$input_file" -map 0:a:0 "${ss_opts[@]}" -t "$video_duration" \
+        -vn -c:a copy "$temp_audio" || die "cutting the audio failed."
 
-# Add the cut audio to the final video
-ffmpeg -y -i "$temp_video" -i "$temp_audio" -map 0:v:0 -map 1:a:0 -c:v copy -c:a copy "$output_file"
-
-# Cleanup
-rm "$temp_audio" "$temp_video"
+    ffmpeg -y -i "$temp_video" -i "$temp_audio" -map 0:v:0 -map 1:a:0 -c:v copy -c:a copy \
+        "${tag_opts[@]}" "$output_file" || die "writing '$output_file' failed."
+else
+    mv -- "$temp_video" "$output_file" || die "writing '$output_file' failed."
+fi
