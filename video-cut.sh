@@ -130,11 +130,8 @@ case "$src_codec" in
     vp9) video_encoder="libvpx-vp9"; enc_opts=(-b:v 0) ;;
     *) video_encoder="$src_codec"; enc_opts=() ;;
 esac
-# The mp4/mov muxer otherwise picks its own track timescale for the stubs; using the source's keeps
-# the parts' timestamps on the same grid, so the concat doesn't rescale (and round) them.
 # (-strict -2 allows experimental encoders, kept from earlier versions.)
 mux_opts=(-strict -2)
-[[ "${ext,,}" =~ ^(mp4|mov|m4v)$ ]] && mux_opts+=(-video_track_timescale "$tb_den")
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -269,8 +266,10 @@ AWK_T_FROM_KF='$3 ~ /K/ && $1 >= t - e && $1 <= t + e { on = 1; m = $1 } on && $
     on && ++n > 64 { exit } END { if (on) print m }'
 # Last display time in the window
 AWK_LAST_PTS='$1 > m { m = $1 } END { if (m != "") print m }'
+# First display time at/after t (packets are in decode order: take the minimum)
+AWK_FIRST_AT_OR_AFTER='$1 >= t - e && (m == "" || $1 < m) { m = $1 } END { if (m != "") print m }'
 
-# Can the copy start at this keyframe (pts $1, dts $2)? H.264 marks open-GOP recovery-point I-frames
+# Can the copy start at this keyframe K1 (pts $1, dts $2)? H.264 marks open-GOP recovery-point I-frames
 # as keyframes too, but splicing onto a non-IDR picture after foreign frames breaks the decoder's
 # picture order (POC) derivation → frames output backwards/duplicated. So for H.264, only IDR frames
 # (NAL type 5) qualify; read the NAL types of that one packet (no decoding). HEVC CRA frames are fine:
@@ -305,13 +304,19 @@ first_splice_point() {
 # - trim bounds are shifted by -eps so a frame within eps of a bound counts as at it (start included,
 #   end excluded), as in the awk programs; then setpts rebases the stub to 0.
 # - -fps_mode passthrough keeps the source frame timing (VFR-safe: no duplicated/dropped frames).
+# - $4: bitstream filters for the output (comma-separated), if any.
 reencode() {
-    local a=$1 b=$2 out=$3 k0_pts k0_dts seek
+    local a=$1 b=$2 out=$3 bsf=$4 k0_pts k0_dts seek
+    local -a bsf_opts=() out_opts=("${mux_opts[@]}")
+    [ -n "$bsf" ] && bsf_opts=(-bsf:v "$bsf")
+    # The mp4/mov muxer otherwise picks its own track timescale; using the source's keeps the parts'
+    # timestamps on the same grid, so the concat doesn't rescale (and round) them.
+    [[ "${out,,}" =~ \.(mp4|mov|m4v)$ ]] && out_opts+=(-video_track_timescale "$tb_den")
     read -r k0_pts k0_dts < <(probe_around "$a" "$AWK_KF_AT_OR_BEFORE" before)
     if [ -z "$k0_pts" ]; then seek=0; else seek=$(pos "$(add "$k0_dts + $eps")"); fi
     ffmpeg -y -noaccurate_seek -ss "$seek" -copyts -i "$input_file" -map 0:v:0 \
         -vf "trim=start=$(add "$a - $eps"):end=$(add "$b - $eps"),setpts=PTS-STARTPTS" -fps_mode passthrough \
-        -c:v "$video_encoder" "${enc_opts[@]}" -crf 18 "${stub_opts[@]}" -an "${mux_opts[@]}" "$out" ||
+        -c:v "$video_encoder" "${enc_opts[@]}" -crf 18 "${stub_opts[@]}" "${bsf_opts[@]}" -an "${out_opts[@]}" "$out" ||
         die "re-encoding [$a, $b) failed."
 }
 
@@ -323,17 +328,31 @@ reencode() {
 # the encoder's output is already Annex B (the same filter would do nothing), so its headers are
 # repeated with dump_extra. In mp4/mov, also switch to the sample entry that allows in-band parameter
 # sets (avc3/hev1). Caveat: Apple players (QuickTime, iOS) may refuse hev1; others play it fine.
-stub_opts=() mid_bsf="" tag_opts=()
-join_tag_opts=() join_stub_opts=() join_mid_bsf=""
+#
+# Matroska keeps no DTS: when read back, a part's first packets have none (if its DTS were negative:
+# B-frames), and the others are guessed from the reorder depth in the header (the first part's, after
+# a concat). ffmpeg then fills in DTS = PTS, out of order, and "fixes" them at the join by moving
+# PTS too (frames off by the reorder delay). So with mkv, the parts and the joined video are written
+# as mp4 (which keeps DTS, and is the tested path above); only the final mux writes Matroska.
+#
+# Joined stubs are also encoded without B-frames (-bf 0, H.264/HEVC): decode times (DTS) must keep
+# increasing across a join, and a stub's own reorder delay would make its first DTS fall before the
+# previous part's last ones (the muxer then squashes them: "Non-monotonic DTS" warnings, container
+# duration a few frames short). See also the head stub's DTS shift below. (With B-frames, the head
+# stub's DTS start negative, and shifted further, the mp4 muxer's edit list drops its first frames.)
+stub_opts=() stub_bsf="" mid_bsf="" tag_opts=() mid_tag_opts=()
+join_tag_opts=() join_part_tag_opts=() join_stub_opts=() join_stub_bsf="" join_mid_bsf="" part_ext=$ext
 case "$src_codec" in
     hevc) join_mid_bsf=",hevc_mp4toannexb" ;;
     h264) join_mid_bsf=",h264_mp4toannexb" ;;
 esac
 if [ -n "$join_mid_bsf" ]; then
-    if [[ "${ext,,}" =~ ^(mp4|mov|m4v)$ ]]; then
-        case "$src_codec" in hevc) join_tag_opts=(-tag:v hev1) ;; h264) join_tag_opts=(-tag:v avc3) ;; esac
+    [ "${ext,,}" = "mkv" ] && part_ext=mp4
+    if [[ "${part_ext,,}" =~ ^(mp4|mov|m4v)$ ]]; then
+        case "$src_codec" in hevc) join_part_tag_opts=(-tag:v hev1) ;; h264) join_part_tag_opts=(-tag:v avc3) ;; esac
     fi
-    join_stub_opts=(-bsf:v dump_extra=freq=keyframe "${join_tag_opts[@]}")
+    [[ "${ext,,}" =~ ^(mp4|mov|m4v)$ ]] && join_tag_opts=("${join_part_tag_opts[@]}")
+    join_stub_opts=(-bf 0 "${join_part_tag_opts[@]}") join_stub_bsf="dump_extra=freq=keyframe"
 fi
 
 # ---- Locate K1, K2, T (raw timestamps) ----
@@ -350,8 +369,18 @@ elif ! lt "$start_abs" "$last_pts" && [ -z "$k1_pts" ]; then
 elif lt "$last_pts" "$end_abs"; then
     end_is_eof=1    # end is past the last frame: copy through to EOF, no tail stub
 else
-    read -r k2_pts k2_dts < <(probe_around "$end_abs" "$AWK_KFS_AT_OR_BEFORE" before | first_splice_point)
+    # Any keyframe will do for K2 (no is_splice_point): the copy ends before it, and the tail stub
+    # starts with its own keyframe, so nothing is ever decoded across a join at K2.
+    read -r k2_pts k2_dts < <(probe_around "$end_abs" "$AWK_KF_AT_OR_BEFORE" before)
     [ -n "$k2_pts" ] && tail_from=$(probe_around "$k2_pts" "$AWK_T_FROM_KF" after)
+fi
+
+# First frame of the cut (the output's time 0). Also catches ranges holding no video frame at all:
+# the video can start after the container's start_time (e.g. mpegts/mkv: ~20ms after the audio), so
+# "f0 f1" can fall entirely before the first frame.
+first_abs=$(probe_around "$start_abs" "$AWK_FIRST_AT_OR_AFTER" after)
+if [ -z "$first_abs" ] || { [ "$end_is_eof" -eq 0 ] && ! lt "$first_abs" "$(add "$end_abs - $eps")"; }; then
+    die "no video frame between $start_arg and $end_arg."
 fi
 
 # Decide: copy needs K1 < end and (EOF, or K1 < T so the copied part is non-empty).
@@ -389,10 +418,22 @@ else
         [ "$n" -gt 0 ] && need_tail=1
     fi
     if [ $((need_head + need_tail)) -gt 0 ]; then
-        stub_opts=("${join_stub_opts[@]}") mid_bsf="$join_mid_bsf" tag_opts=("${join_tag_opts[@]}")
+        stub_opts=("${join_stub_opts[@]}") stub_bsf="$join_stub_bsf" mid_bsf="$join_mid_bsf"
+        tag_opts=("${join_tag_opts[@]}") mid_tag_opts=("${join_part_tag_opts[@]}")
+        temp_head="$tmpdir/head.$part_ext" temp_mid="$tmpdir/mid.$part_ext" temp_tail="$tmpdir/tail.$part_ext"
     fi
 
-    [ "$need_head" -eq 1 ] && { reencode "$start_abs" "$k1_pts" "$temp_head"; parts+=("$temp_head"); }
+    # Head stub: its decode times must end before the copied part's first one, which precedes K1's
+    # display time by the source's reorder delay (K1 PTS - DTS; the copy keeps it, see below). So shift
+    # the stub's DTS earlier by that delay (it's the first part: nothing before it to collide with).
+    # (The parts are never Matroska here, see above: its muxer would shift the whole stub later instead.)
+    if [ "$need_head" -eq 1 ]; then
+        head_bsf=$stub_bsf
+        delay=$(add "$k1_pts - $k1_dts")
+        lt 0 "$delay" && head_bsf+="${head_bsf:+,}setts=dts=DTS-round($delay/TB)"
+        reencode "$start_abs" "$k1_pts" "$temp_head" "$head_bsf"
+        parts+=("$temp_head")
+    fi
 
     # Middle: fast seek to K1's DTS (+eps, as in reencode); with -copyts the bitstream filters see raw
     # timestamps. noise drops every packet displayed outside [K1, T) (with half-frame margins): the
@@ -402,22 +443,32 @@ else
     # as in the source).
     # Input -to stops reading soon after K2: everything kept is decoded before K2, and B-frame reorder
     # delays are far below the 2s margin.
+    # Matroska stores no DTS: right after a seek, the demuxer gives the first packets (K1 and up to the
+    # reorder depth) none. Fill them in: K1 at its reorder offset (K1 DTS - PTS, as probed over a
+    # continuous read), the next ones 1 tick after the previous (the demuxer's later DTS start at K1's PTS).
+    mid_dts="if(isnan(DTS)\\,if(N\\,PREV_OUTDTS+1\\,round($(add "$k1_dts - $k1_pts")/TB))\\,DTS-STARTPTS)"
     drop="lt(pts*tb\\,$(add "$k1_pts - $half_frame"))"
     to_opts=()
     if [ "$end_is_eof" -eq 0 ]; then
         drop+="+gte(pts*tb\\,$(add "$tail_from - $half_frame"))"
         to_opts=(-to "$(pos "$(add "$k2_pts + 2")")")
     fi
+    # Same track timescale as the stubs (see reencode): the mp4 muxer would otherwise raise a coarse one
+    # (mkv's 1/1000 → 1/16000), and the concat demuxer mis-scales the offset of parts whose time base
+    # differs from the first part's (frames land seconds off).
+    mid_mux_opts=()
+    [[ "${temp_mid,,}" =~ \.(mp4|mov|m4v)$ ]] && mid_mux_opts=(-video_track_timescale "$tb_den")
     ffmpeg -y -ss "$(pos "$(add "$k1_dts + $eps")")" "${to_opts[@]}" -copyts -i "$input_file" -map 0:v:0 \
-        -c:v copy -bsf:v "noise=drop=$drop,setts=pts=PTS-STARTPTS:dts=DTS-STARTPTS$mid_bsf" \
-        "${tag_opts[@]}" -an "$temp_mid" || die "stream-copying the middle part failed."
+        -c:v copy -bsf:v "noise=drop=$drop,setts=pts=PTS-STARTPTS:dts=$mid_dts$mid_bsf" \
+        "${mid_tag_opts[@]}" "${mid_mux_opts[@]}" -an "$temp_mid" || die "stream-copying the middle part failed."
     parts+=("$temp_mid")
 
-    [ "$need_tail" -eq 1 ] && { reencode "$tail_from" "$end_abs" "$temp_tail"; parts+=("$temp_tail"); }
+    [ "$need_tail" -eq 1 ] && { reencode "$tail_from" "$end_abs" "$temp_tail" "$stub_bsf"; parts+=("$temp_tail"); }
 
     if [ "${#parts[@]}" -eq 1 ]; then
         mv -- "${parts[0]}" "$temp_video"
     else
+        temp_video="$tmpdir/video.$part_ext"
         # Bare file names: the concat demuxer resolves them relative to the list's directory.
         for p in "${parts[@]}"; do echo "file '$(basename -- "$p")'"; done > "$temp_list"
         ffmpeg -y -f concat -safe 0 -i "$temp_list" -c copy "${tag_opts[@]}" "$temp_video" ||
@@ -426,21 +477,35 @@ else
 fi
 
 if [ "$has_audio" -eq 1 ]; then
-    # Cut the audio: start at start_time, same duration as the video (stream copy: starts on the first
-    # packet at/after start, so the offset is under one audio frame, e.g. 21ms for AAC). Positions,
-    # not raw timestamps: ffmpeg handles start_time here. Hybrid seek, as fast as an input seek: input
-    # pre-seek to 5s before, then an output seek over the remaining 5s (audio packets are all
-    # keyframes). At start 0 there is no output seek at all: it compares DTS, and would drop the
-    # encoder-priming packets, which have negative timestamps (AAC: 2 packets, marked to be skipped).
-    video_duration=$(ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 "$temp_video")
-    audio_seek=$(add "$start_time - 5"); lt "$audio_seek" 0 && audio_seek=0
-    audio_ss=$(add "$start_time - $audio_seek")
+    # Cut the audio to the video's span, taken from the source's frame timestamps: from the first frame
+    # (first_abs, the output's time 0) to the first frame displayed at/after end, or the
+    # source's end for an end past the last frame. (Not from the joined video's container duration: a
+    # container can misreport it, and the audio would be cut short or long.)
+    if [ "$end_is_eof" -eq 1 ]; then
+        video_end_abs=${dur_abs:-$(add "$last_pts + 2 * $half_frame")}
+    else
+        video_end_abs=$(probe_around "$end_abs" "$AWK_FIRST_AT_OR_AFTER" after)
+    fi
+    [ -n "$first_abs" ] && [ -n "$video_end_abs" ] || die "could not locate the cut's frames."
+    audio_start=$(pos "$first_abs")
+    audio_duration=$(add "$video_end_abs - $first_abs")
+    # Stream copy: starts on the first audio packet at/after audio_start, so the offset is under one
+    # audio frame (e.g. 21ms for AAC). Positions, not raw timestamps: ffmpeg handles start_time here.
+    # Hybrid seek, as fast as an input seek: input pre-seek to 5s before, then an output seek over the
+    # remaining 5s (audio packets are all keyframes). At 0 there is no output seek at all: it compares
+    # DTS, and would drop the encoder-priming packets, which have negative timestamps (AAC: 2 packets,
+    # marked to be skipped).
+    audio_seek=$(add "$audio_start - 5"); lt "$audio_seek" 0 && audio_seek=0
+    audio_ss=$(add "$audio_start - $audio_seek")
     ss_opts=(); lt 0 "$audio_ss" && ss_opts=(-ss "$audio_ss")
-    ffmpeg -y -ss "$audio_seek" -i "$input_file" -map 0:a:0 "${ss_opts[@]}" -t "$video_duration" \
+    ffmpeg -y -ss "$audio_seek" -i "$input_file" -map 0:a:0 "${ss_opts[@]}" -t "$audio_duration" \
         -vn -c:a copy "$temp_audio" || die "cutting the audio failed."
 
     ffmpeg -y -i "$temp_video" -i "$temp_audio" -map 0:v:0 -map 1:a:0 -c:v copy -c:a copy \
         "${tag_opts[@]}" "$output_file" || die "writing '$output_file' failed."
+elif [ "${temp_video##*.}" != "$ext" ]; then
+    ffmpeg -y -i "$temp_video" -map 0:v:0 -c:v copy "${tag_opts[@]}" "$output_file" ||
+        die "writing '$output_file' failed."
 else
     mv -- "$temp_video" "$output_file" || die "writing '$output_file' failed."
 fi
