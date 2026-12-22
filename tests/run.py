@@ -2,7 +2,10 @@
 """Regression suite for video-cut.sh. See tests/README.md.
 
 usage: tests/run.py [--suite cases|quirks|perf ...] [--ffmpeg-dir DIR] [--source FILE ...]
-                    [-k FILTER] [-j N] [-v] [--keep] [--clean]
+                    [-k FILTER] [-j N] [-v] [--keep] [--clean] [--set-baseline]
+
+Exit status: 0 all good, 1 something FAIL / BROKEN / ERROR, 2 nothing failed but ffmpeg isn't the
+validated major version (tests/baseline.json): review the run, then --set-baseline.
 """
 
 import argparse
@@ -15,7 +18,7 @@ import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from vctest import cases, ffm, perf, quirks, sources  # noqa: E402
+from vctest import baseline, cases, ffm, perf, quirks, sources  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -33,8 +36,13 @@ def main():
     ap.add_argument("-v", action="store_true", help="show every check, not only failures")
     ap.add_argument("--keep", action="store_true", help="keep the cut outputs (in the cache's out/ folder)")
     ap.add_argument("--clean", action="store_true", help="delete this ffmpeg version's cache first")
+    ap.add_argument("--set-baseline", action="store_true",
+                    help="record this run as the validated baseline (full runs with nothing failed only)")
     a = ap.parse_args()
     suites = a.suite or ["cases", "quirks", "perf"]
+    partial = bool(a.suite and set(a.suite) != {"cases", "quirks", "perf"}) or bool(a.filter or a.source)
+    if a.set_baseline and partial:
+        ap.error("--set-baseline needs a full run: no --suite subset, -k or --source")
 
     if a.ffmpeg_dir:
         os.environ["PATH"] = os.path.abspath(a.ffmpeg_dir) + os.pathsep + os.environ["PATH"]
@@ -47,6 +55,13 @@ def main():
         shutil.rmtree(out_dir)
     os.makedirs(out_dir)
     print(f"{ver}\n  ffmpeg: {shutil.which('ffmpeg')}\n  cache:  {cache}\n")
+    base = baseline.load()
+    attention, notes = baseline.version_notes(base)
+    banner = "ATTENTION" if attention else "Note"
+    for line in notes:
+        print(f"{banner}: {line}")
+    if notes:
+        print()
 
     match = (lambda name: a.filter in name) if a.filter else (lambda name: True)
     report = {"ffmpeg": ver, "date": time.strftime("%Y-%m-%d %H:%M"), "cases": [], "quirks": [], "perf": []}
@@ -195,9 +210,25 @@ def main():
 
     with open(os.path.join(cache, "report.json"), "w") as f:
         json.dump(report, f, indent=1)
+
+    diffs = baseline.differences(base, report, partial)
+    if base is not None:
+        print(f"Against the baseline ({baseline.short(base['ffmpeg'])}, {base['date']})" + (" (only what ran)" if partial else ""))
+        for line in diffs or ["no differences"]:
+            print(f"  {line}")
+        print()
     print("Summary: " + ", ".join(f"{n} {k}" for k, n in sorted(counts.items())))
     print(f"Report: {os.path.join(cache, 'report.json')}")
-    return 1 if failed else 0
+    for line in notes if attention else []:
+        print(f"ATTENTION: {line}")
+    if a.set_baseline:
+        if failed:
+            print("Baseline NOT updated: something failed.")
+        else:
+            baseline.save(report)
+            print(f"Baseline updated: {baseline.PATH}")
+            return 0
+    return 1 if failed else 2 if attention else 0
 
 
 if __name__ == "__main__":

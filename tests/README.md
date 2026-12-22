@@ -18,11 +18,30 @@ python3 tests/run.py --ffmpeg-dir ~/ffmpeg-9.0/bin   # test another ffmpeg build
 python3 tests/run.py --source ~/Videos/clip.mp4      # also run the cut cases on a real video
 python3 tests/run.py --keep           # keep the cut outputs in the cache's out/ folder
 python3 tests/run.py --clean          # regenerate this version's cache
+python3 tests/run.py --set-baseline   # full run, recorded as the validated baseline if nothing failed
 ```
 
 Requires Python 3, bash, bc, and ffmpeg/ffprobe with libx265, libx264, libsvtav1, libvpx-vp9, aac and
-libopus. A source whose encoder is missing is skipped. Exit status is 1 if anything is FAIL, BROKEN or
-ERROR.
+libopus. A source whose encoder is missing is skipped.
+
+Exit status: 1 if anything is FAIL, BROKEN or ERROR; otherwise 2 if ffmpeg isn't the validated major
+version (see below); otherwise 0.
+
+## The validated baseline
+
+`tests/baseline.json` (versioned) records the ffmpeg the script was last fully validated with, and
+the status of every case, quirk and perf check it gave. Every run:
+
+- prints **ATTENTION** at the start and the end when ffmpeg's major version differs from the
+  baseline's (or can't be read, as for git snapshots), and then exits with 2 even if everything
+  passed. A new major version gets a deliberate review instead of slipping in with a system update.
+  A different version with the same major is only noted.
+- ends with an "Against the baseline" section: every status that changed (e.g. `PRESENT → GONE`,
+  `PASS → FAIL`), and, on a full run, cases that appeared or disappeared (the generated sources depend
+  on the ffmpeg that makes them, so a new version can add or drop a few cases).
+
+After reviewing a full run on a new ffmpeg, `--set-baseline` records it (refused on a partial run or
+when something failed). Commit the updated `baseline.json` with any script changes it called for.
 
 ## What it checks
 
@@ -76,13 +95,16 @@ the same, and must never scan the whole file (counted by tracing the script with
 
 ## Moving to a new ffmpeg
 
-1. `python3 tests/run.py --ffmpeg-dir <new build's bin>`. Each version gets its own cache, so the old
-   results stay in place for comparison.
+1. `python3 tests/run.py --ffmpeg-dir <new build's bin>` (or just `python3 tests/run.py` once the
+   system ffmpeg is updated). Each version gets its own cache, so the old results stay in place for
+   comparison. Start from the "Against the baseline" section.
 2. **FAIL / BROKEN**: the new version changed something the script relies on. Fix the script.
 3. **GONE**: try removing or simplifying the named workaround in `video-cut.sh`. Re-run the whole
    suite: the cut cases are the real safety net, a probe only says a workaround *may* be unneeded.
    Keep the workaround if older ffmpeg versions must still be supported.
 4. **XPASS**: remove the `xfail` entry from the recipe once confirmed.
+5. When the new version is the one in use: `python3 tests/run.py --set-baseline`, and commit
+   `baseline.json`.
 
 When fixing a new edge case in the script, add a cut case or a source that reproduces it. When adding
 a workaround for an ffmpeg quirk, add a probe for it.
