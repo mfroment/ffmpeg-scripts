@@ -16,10 +16,20 @@
 #   hh:mm:ss   hours, minutes, seconds (e.g. 0:01:30)
 #   p/q        exact rational seconds (e.g. 30000/1001)
 #   fN         frame number, 0-indexed (e.g. f120). Note: for CFR videos only
-# The output holds the frames displayed in [start, end): the frame at <end> is excluded.
+# The output holds the frames displayed in [start, end): the frame at <end> is excluded. An end past
+# the end of the video keeps the video to its last frame, and the audio to <end> or to its own end,
+# whichever comes first (so an end past both keeps the natural ending).
 #
-# Kept: the first video and the first audio track. Dropped: other tracks, subtitles, attachments
-# (see the note above the cutting section).
+# Kept: the first video and the first audio track, the file's metadata (creation date, location...),
+# the rotation flag. Dropped: other tracks, subtitles, attachments (see the note above the cutting
+# section), chapters (their times would not match the cut).
+#
+# Limitations:
+#   - Dolby Vision: the re-encoded stubs can't carry it, so whenever a stub is re-encoded, the Dolby
+#     Vision metadata is stripped from the whole output (with a warning), which then plays as its base
+#     layer (e.g. HLG for iPhone videos). A cut with no re-encoded stub keeps it.
+#   - H.264 open-GOP sources: the copy can only start on an IDR frame; with none in reach, the range
+#     is re-encoded whole (correct, but slow on long ranges). See is_splice_point.
 #
 # Requires bash 4+, ffmpeg/ffprobe (written against 8.0), bc, awk.
 
@@ -34,8 +44,8 @@ start_arg=$1
 end_arg=$2
 input_file=$3
 [ -f "$input_file" ] || die "input file '$input_file' not found."
-# Intermediate files are written in the input's container (= extension): concatenating parts of a
-# different container than the source caused glitches.
+# Intermediate files are written in the input's container (= extension), except Matroska joins (see
+# the note on part_ext below).
 ext="${input_file##*.}"
 if [ "$#" -eq 4 ]; then
     output_file=$4
@@ -116,6 +126,10 @@ tb_frac=$(probe_stream v:0 time_base)
 tb_num="${tb_frac%%/*}" tb_den="${tb_frac##*/}"
 has_audio=0
 [ -n "$(probe_stream a:0 codec_name)" ] && has_audio=1
+# Dolby Vision (configuration record in the stream's side data): see Limitations above.
+has_dovi=0
+ffprobe -v error -select_streams v:0 -show_entries stream_side_data=side_data_type -of csv=p=0 "$input_file" |
+    grep -qi 'dovi\|dolby' && has_dovi=1
 
 # Re-encoder for the stubs: the source codec's default encoder (hevc → libx265, h264 → libx264...)
 # at -crf 18, except:
@@ -304,6 +318,10 @@ first_splice_point() {
 # - trim bounds are shifted by -eps so a frame within eps of a bound counts as at it (start included,
 #   end excluded), as in the awk programs; then setpts rebases the stub to 0.
 # - -fps_mode passthrough keeps the source frame timing (VFR-safe: no duplicated/dropped frames).
+# - -noautorotate: by default ffmpeg applies the rotation flag (display matrix) to the decoded pixels
+#   when re-encoding, while the copied part keeps the source's pixels + flag: in the joined output,
+#   the copied part would then display sideways. Without autorotation, the stub keeps the source's
+#   pixels and its rotation flag, like the copied part.
 # - $4: bitstream filters for the output (comma-separated), if any.
 reencode() {
     local a=$1 b=$2 out=$3 bsf=$4 k0_pts k0_dts seek
@@ -314,7 +332,7 @@ reencode() {
     [[ "${out,,}" =~ \.(mp4|mov|m4v)$ ]] && out_opts+=(-video_track_timescale "$tb_den")
     read -r k0_pts k0_dts < <(probe_around "$a" "$AWK_KF_AT_OR_BEFORE" before)
     if [ -z "$k0_pts" ]; then seek=0; else seek=$(pos "$(add "$k0_dts + $eps")"); fi
-    ffmpeg -y -noaccurate_seek -ss "$seek" -copyts -i "$input_file" -map 0:v:0 \
+    ffmpeg -y -noautorotate -noaccurate_seek -ss "$seek" -copyts -i "$input_file" -map 0:v:0 \
         -vf "trim=start=$(add "$a - $eps"):end=$(add "$b - $eps"),setpts=PTS-STARTPTS" -fps_mode passthrough \
         -c:v "$video_encoder" "${enc_opts[@]}" -crf 18 "${stub_opts[@]}" "${bsf_opts[@]}" -an "${out_opts[@]}" "$out" ||
         die "re-encoding [$a, $b) failed."
@@ -348,12 +366,26 @@ case "$src_codec" in
 esac
 if [ -n "$join_mid_bsf" ]; then
     [ "${ext,,}" = "mkv" ] && part_ext=mp4
-    if [[ "${part_ext,,}" =~ ^(mp4|mov|m4v)$ ]]; then
-        case "$src_codec" in hevc) join_part_tag_opts=(-tag:v hev1) ;; h264) join_part_tag_opts=(-tag:v avc3) ;; esac
-    fi
-    [[ "${ext,,}" =~ ^(mp4|mov|m4v)$ ]] && join_tag_opts=("${join_part_tag_opts[@]}")
+    case "$src_codec" in hevc) in_band_tag=hev1 ;; h264) in_band_tag=avc3 ;; esac
+    [[ "${part_ext,,}" =~ ^(mp4|mov|m4v)$ ]] && join_part_tag_opts=(-tag:v "$in_band_tag")
+    # (The output's own container decides its tag: its extension may differ from the input's.)
+    [[ "${output_file,,}" =~ \.(mp4|mov|m4v)$ ]] && join_tag_opts=(-tag:v "$in_band_tag")
     join_stub_opts=(-bf 0 "${join_part_tag_opts[@]}") join_stub_bsf="dump_extra=freq=keyframe"
 fi
+
+# Dolby Vision: stripped from every part (RPUs + configuration record) as soon as one stub is
+# re-encoded: a mix would signal Dolby Vision for frames without metadata. dovi_rpu=strip=1 does both.
+dovi_bsf=""
+if [ "$has_dovi" -eq 1 ]; then
+    if ffmpeg -hide_banner -bsfs 2>/dev/null | grep -qx ' *dovi_rpu'; then
+        dovi_bsf="dovi_rpu=strip=1"
+    else
+        echo "Warning: this ffmpeg has no dovi_rpu filter: Dolby Vision can't be stripped cleanly." >&2
+    fi
+fi
+warn_dovi() {
+    [ "$has_dovi" -eq 1 ] && echo "Warning: re-encoding stubs: Dolby Vision metadata dropped from the output (plays as its base layer, e.g. HLG)." >&2
+}
 
 # ---- Locate K1, K2, T (raw timestamps) ----
 read -r k1_pts k1_dts < <(probe_around "$start_abs" "$AWK_KFS_AT_OR_AFTER" after | first_splice_point)
@@ -401,7 +433,8 @@ fi
 # sub-second window, flooding the decoder and ballooning to tens of GB (WSL crash). Subs/attachments dropped.
 # TODO: optionally carry them into the output when present — subtitles cut+shifted, attachments copied as-is.
 if [ "$use_copy" -eq 0 ]; then
-    reencode "$start_abs" "$end_abs" "$temp_video"
+    warn_dovi
+    reencode "$start_abs" "$end_abs" "$temp_video" "$dovi_bsf"
 else
     parts=()
     # A stub is made only if frames are displayed in its range: e.g. mkv's first frame can sit at
@@ -418,7 +451,11 @@ else
         [ "$n" -gt 0 ] && need_tail=1
     fi
     if [ $((need_head + need_tail)) -gt 0 ]; then
+        warn_dovi
         stub_opts=("${join_stub_opts[@]}") stub_bsf="$join_stub_bsf" mid_bsf="$join_mid_bsf"
+        # (In the copied part, dovi_rpu goes after *_mp4toannexb: placed before it, the joined output
+        # was corrupt, as of ffmpeg 8.0.1.)
+        [ -n "$dovi_bsf" ] && stub_bsf="$dovi_bsf${stub_bsf:+,$stub_bsf}" mid_bsf="$mid_bsf,$dovi_bsf"
         tag_opts=("${join_tag_opts[@]}") mid_tag_opts=("${join_part_tag_opts[@]}")
         temp_head="$tmpdir/head.$part_ext" temp_mid="$tmpdir/mid.$part_ext" temp_tail="$tmpdir/tail.$part_ext"
     fi
@@ -471,24 +508,24 @@ else
         temp_video="$tmpdir/video.$part_ext"
         # Bare file names: the concat demuxer resolves them relative to the list's directory.
         for p in "${parts[@]}"; do echo "file '$(basename -- "$p")'"; done > "$temp_list"
-        ffmpeg -y -f concat -safe 0 -i "$temp_list" -c copy "${tag_opts[@]}" "$temp_video" ||
+        ffmpeg -y -f concat -safe 0 -i "$temp_list" -c copy "${mid_tag_opts[@]}" "$temp_video" ||
             die "joining the parts failed."
     fi
 fi
 
 if [ "$has_audio" -eq 1 ]; then
     # Cut the audio to the video's span, taken from the source's frame timestamps: from the first frame
-    # (first_abs, the output's time 0) to the first frame displayed at/after end, or the
-    # source's end for an end past the last frame. (Not from the joined video's container duration: a
-    # container can misreport it, and the audio would be cut short or long.)
+    # (first_abs, the output's time 0) to the first frame displayed at/after end. (Not from the joined
+    # video's container duration: a container can misreport it, and the audio would be cut short or
+    # long.) For an end past the last frame: to end itself, or to the audio's own end if sooner.
     if [ "$end_is_eof" -eq 1 ]; then
-        video_end_abs=${dur_abs:-$(add "$last_pts + 2 * $half_frame")}
+        audio_end_abs=$end_abs
     else
-        video_end_abs=$(probe_around "$end_abs" "$AWK_FIRST_AT_OR_AFTER" after)
+        audio_end_abs=$(probe_around "$end_abs" "$AWK_FIRST_AT_OR_AFTER" after)
     fi
-    [ -n "$first_abs" ] && [ -n "$video_end_abs" ] || die "could not locate the cut's frames."
+    [ -n "$audio_end_abs" ] || die "could not locate the cut's frames."
     audio_start=$(pos "$first_abs")
-    audio_duration=$(add "$video_end_abs - $first_abs")
+    audio_duration=$(add "$audio_end_abs - $first_abs")
     # Stream copy: starts on the first audio packet at/after audio_start, so the offset is under one
     # audio frame (e.g. 21ms for AAC). Positions, not raw timestamps: ffmpeg handles start_time here.
     # Hybrid seek, as fast as an input seek: input pre-seek to 5s before, then an output seek over the
@@ -501,11 +538,15 @@ if [ "$has_audio" -eq 1 ]; then
     ffmpeg -y -ss "$audio_seek" -i "$input_file" -map 0:a:0 "${ss_opts[@]}" -t "$audio_duration" \
         -vn -c:a copy "$temp_audio" || die "cutting the audio failed."
 
-    ffmpeg -y -i "$temp_video" -i "$temp_audio" -map 0:v:0 -map 1:a:0 -c:v copy -c:a copy \
-        "${tag_opts[@]}" "$output_file" || die "writing '$output_file' failed."
-elif [ "${temp_video##*.}" != "$ext" ]; then
-    ffmpeg -y -i "$temp_video" -map 0:v:0 -c:v copy "${tag_opts[@]}" "$output_file" ||
-        die "writing '$output_file' failed."
-else
-    mv -- "$temp_video" "$output_file" || die "writing '$output_file' failed."
 fi
+
+# Final mux, always (a remux: cheap), so that:
+# - the file's metadata (creation date, location, title...) comes from the source, not from the temp
+#   files (the source is opened for that only: nothing is read from its streams); chapters are
+#   dropped, as their times would not match the cut;
+# - the output is written in the output's container, even if its extension differs from the input's.
+audio_in=() audio_map=()
+[ "$has_audio" -eq 1 ] && audio_in=(-i "$temp_audio") audio_map=(-map 1:a:0)
+ffmpeg -y -i "$temp_video" "${audio_in[@]}" -i "$input_file" -map 0:v:0 "${audio_map[@]}" -c copy \
+    -map_metadata "$((has_audio + 1))" -map_chapters -1 "${tag_opts[@]}" "$output_file" ||
+    die "writing '$output_file' failed."
