@@ -98,21 +98,50 @@ def frame_pts(path):
 
 def frame_md5s(path):
     """md5 of each decoded video frame (native pixel format), presentation order."""
-    out = ok(["ffmpeg", "-v", "error", "-i", path, "-map", "0:v:0", "-fps_mode", "passthrough",
+    out = ok(["ffmpeg", "-v", "error", "-noautorotate", "-i", path, "-map", "0:v:0", "-fps_mode", "passthrough",
               "-f", "framemd5", "-"]).stdout
     return [l.rsplit(",", 1)[1].strip() for l in out.splitlines() if l and not l.startswith("#")]
 
 
 def _raw_frames(path, vf, size):
-    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-map", "0:v:0", "-fps_mode", "passthrough",
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-noautorotate", "-i", path, "-map", "0:v:0", "-fps_mode", "passthrough",
                           "-vf", vf, "-f", "rawvideo", "-"], capture_output=True, check=True).stdout
     return [raw[i:i + size] for i in range(0, len(raw) - size + 1, size)]
 
 
 def frame_codes(path):
-    """Frame numbers decoded from the code band of a generated video, presentation order."""
+    """Frame numbers decoded from the code band of a generated video, presentation order.
+    [] if the band can't be read (e.g. frames of another size: wrongly rotated)."""
     vf = f"crop={WIDTH}:{BAND_H}:0:0,scale={CODE_BITS}:1:flags=area,format=gray"
-    return [sum(1 << i for i, b in enumerate(f) if b > 128) for f in _raw_frames(path, vf, CODE_BITS)]
+    try:
+        frames = _raw_frames(path, vf, CODE_BITS)
+    except subprocess.CalledProcessError:
+        return []
+    return [sum(1 << i for i, b in enumerate(f) if b > 128) for f in frames]
+
+
+def frame_sizes(path):
+    """Distinct (width, height) of the decoded video frames (not rotated)."""
+    out = run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_frames",
+               "-show_entries", "frame=width,height", "-of", "json", path]).stdout
+    frames = json.loads(out or "{}").get("frames", [])
+    return sorted({(f["width"], f["height"]) for f in frames if "width" in f})
+
+
+def rotation(path):
+    """Rotation flag (display matrix) of the video stream, in degrees; 0 if none."""
+    out = run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+               "stream_side_data=rotation", "-of", "csv=p=0", path]).stdout
+    vals = [v for v in re.findall(r"-?\d+", out)]
+    return int(vals[0]) if vals else 0
+
+
+def format_info(path):
+    """(format_name, {tag: value}) of a file."""
+    out = run(["ffprobe", "-v", "error", "-show_entries", "format=format_name:format_tags", "-of", "json",
+               path]).stdout
+    f = json.loads(out or "{}").get("format", {})
+    return f.get("format_name", ""), f.get("tags", {})
 
 
 THUMB_W, THUMB_H = 48, 27
@@ -132,7 +161,7 @@ def decode_errors(path, ignore=()):
     """Video decode errors (lines on stderr), minus those in `ignore` (compared without the
     "@ 0x..." addresses: e.g. a source's own errors). Ignores the null muxer's 'non monotonically
     increasing dts' warnings: an artefact of rounding to ms time bases (mkv), present on sources too."""
-    p = run(["ffmpeg", "-v", "error", "-i", path, "-map", "0:v:0", "-f", "null", "-"])
+    p = run(["ffmpeg", "-v", "error", "-noautorotate", "-i", path, "-map", "0:v:0", "-f", "null", "-"])
     skip = {_norm_err(l) for l in ignore}
     return [l for l in p.stderr.splitlines()
             if l.strip() and "non monotonically" not in l and _norm_err(l) not in skip]

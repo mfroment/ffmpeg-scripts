@@ -17,16 +17,51 @@ Checks per case:
   reencode  re-encoding stayed minimal: re-encoded frames (decoded md5 differs from the source's;
             stream-copied frames decode bit-identically) <= the frames in the head stub [start, K1)
             plus the tail stub [T, end), as derived from the source's keyframes
-  audio     audio present (if the source has some), starting with the video and lasting as long
-            (within 50ms: stream-copied audio starts on a packet boundary, e.g. 21ms for AAC)
+  audio     audio present (if the source has some), starting with the video (within 50ms:
+            stream-copied audio starts on a packet boundary, e.g. 21ms for AAC) and ending with it;
+            for an end past the last video frame: at the end asked for, or at the source audio's own
+            end if sooner
+  picture   every frame has the source's size and the output keeps the source's rotation flag
+            (re-encoded stubs must not be rotated while the copied part keeps the flag)
+  metadata  the output keeps the source's title and creation date (if any)
+  container for an output extension other than the input's: the output is in that container
+  dovi      (Dolby Vision cases) the "Dolby Vision dropped" warning is printed exactly when a stub is
+            re-encoded
+
+Dolby Vision can't be generated with ffmpeg, so its path is tested on ordinary HEVC sources with a
+copy of the script patched on the fly to believe the source has Dolby Vision (see dovi_script): the
+stripping filters then run for real (on streams without Dolby Vision metadata), and the outputs must
+pass all the usual checks. Nothing test-only lives in the script itself.
 """
 
 import os
+import threading
 import time
 
 from . import ffm
 
 SCRIPT = os.path.join(os.path.dirname(__file__), "..", "..", "video-cut.sh")
+
+# Patch forcing the script's Dolby Vision detection on. Must match exactly one line of the script: if
+# the detection is rewritten, the Dolby Vision cases fail (ERROR) until this is updated.
+DOVI_PATCH = ("\nhas_dovi=0\n", "\nhas_dovi=1\n")
+DOVI_WARNING = "Dolby Vision metadata dropped"
+
+
+def dovi_script(out_dir):
+    """Copy of video-cut.sh with Dolby Vision detection forced on (written atomically: parallel cases)."""
+    with open(SCRIPT) as f:
+        text = f.read()
+    old, new = DOVI_PATCH
+    if text.count(old) != 1:
+        raise RuntimeError(f"can't force Dolby Vision detection: {old.strip()!r} is not exactly once in "
+                           "video-cut.sh (update cases.DOVI_PATCH)")
+    path = os.path.join(out_dir, "video-cut.dovi.sh")
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}"
+    with open(tmp, "w") as f:
+        f.write(text.replace(old, new))
+    os.replace(tmp, path)
+    return path
 AUDIO_TOL = 0.05
 TIMING_TOL = 0.0025  # 1ms time bases (mkv) round each side: 2ms seen, harmless next to a 16ms+ frame
 
@@ -37,6 +72,8 @@ class Case:
         self.start_arg, self.end_arg = start_arg, end_arg
         self.start_s, self.end_s = start_s, end_s  # positions in seconds (from start_time)
         self.expect_fail = False  # the script must refuse this range (exit != 0, no output)
+        self.out_ext = None       # output extension, if not the source's
+        self.dovi = None          # Dolby Vision case: whether the "dropped" warning is expected
 
     @property
     def id(self):
@@ -86,6 +123,21 @@ def make_cases(src):
             add("first-frame-only", 0, den / num, sa="f0", ea="f1")
     # The video can start after the container's start_time (mpegts/mkv: audio first): f0-f1 may then
     # hold no frame. Cut the actual first frame by time too; and check that an empty range fails.
+    # Dolby Vision path (HEVC only), with the patched script: stubs re-encoded → stripped + warning;
+    # a range re-encoded whole → same; a copy without stubs → kept, no warning.
+    if src.codec == "hevc" and src.generated and not src.name.startswith("long_"):
+        for name, s_, e_, warn in [("dovi-stubs", pos(a[0]) + 2.5 * fd, pos(b[0]) + 3.5 * fd, True),
+                                   ("dovi-reencode-whole", pos(a[0]) + 1.5 * fd, pos(a[0]) + 7.5 * fd, True),
+                                   ("dovi-copy-only", 0, big, False)]:
+            add(name, s_, e_, ea="99999" if e_ == big else None, sa="0" if s_ == 0 else None)
+            cases[-1].dovi = warn
+    # An output in another container than the input's (the script's parts stay in the input's).
+    add("other-container", pos(a[0]) + 2.5 * fd, pos(b[0]) + 3.5 * fd)
+    cases[-1].out_ext = ".mp4" if src.path.endswith(".mkv") else ".mkv"
+    # Audio longer than the video: an end between the two ends keeps the audio up to that end.
+    a_end = src.audio_end() if src.has_audio else None
+    if a_end is not None and a_end - pts[-1] > 1:
+        add("end-in-audio-overhang", pos(b[0]) + 1.5 * fd, pos((pts[-1] + a_end) / 2))
     if len(pts) > 1:
         add("first-frame-by-time", pos(pts[0]), pos(pts[1]))
         if pts[0] - st0 > 2 * ffm.EPS:
@@ -153,11 +205,12 @@ def _describe_mismatch(out_idx, exp_idx):
 
 def run_case(case, out_dir, timeout=900):
     src = case.src
-    ext = os.path.splitext(src.path)[1]
+    ext = case.out_ext or os.path.splitext(src.path)[1]
     out = os.path.join(out_dir, f"{src.name}.{case.name}{ext}".replace(os.sep, "_"))
     log = out + ".log"
     t0 = time.time()
-    p = ffm.run(["bash", SCRIPT, case.start_arg, case.end_arg, src.path, out], timeout=timeout)
+    script = dovi_script(out_dir) if case.dovi is not None else SCRIPT
+    p = ffm.run(["bash", script, case.start_arg, case.end_arg, src.path, out], timeout=timeout)
     elapsed = time.time() - t0
     with open(log, "w") as f:
         f.write(p.stdout + p.stderr)
@@ -202,10 +255,36 @@ def run_case(case, out_dir, timeout=900):
         v, a = ffm.stream_span(out, "v:0"), ffm.stream_span(out, "a:0")
         if a is None:
             checks["audio"] = (False, "no audio stream")
+        elif end_abs > src.pts[-1] + ffm.EPS and exp_idx:
+            # End past the last frame: audio to the end asked for, or to its own end if sooner.
+            ds = a[0] - v[0]
+            want = min(end_abs, src.audio_end()) - src.pts[exp_idx[0]]
+            de = (a[1] - v[0]) - want
+            checks["audio"] = (abs(ds) <= AUDIO_TOL and abs(de) <= AUDIO_TOL,
+                               f"start {ds * 1000:+.0f}ms vs video, end {de * 1000:+.0f}ms vs expected "
+                               f"({want:.3f}s)")
         else:
             ds, de = a[0] - v[0], a[1] - v[1]
             checks["audio"] = (abs(ds) <= AUDIO_TOL and abs(de) <= AUDIO_TOL,
                                f"start {ds * 1000:+.0f}ms, end {de * 1000:+.0f}ms vs video")
+
+    sizes, want_sizes = ffm.frame_sizes(out), src.frame_sizes()
+    rot, want_rot = ffm.rotation(out), src.rotation()
+    checks["picture"] = (sizes == want_sizes and rot == want_rot,
+                         f"frame sizes {sizes} (source {want_sizes}), rotation {rot} (source {want_rot})")
+
+    fmt, tags = ffm.format_info(out)
+    want_tags = {k: v for k, v in src.format_tags().items() if k in ("title", "creation_time")}
+    lost = {k: v for k, v in want_tags.items() if tags.get(k) != v}
+    if want_tags:
+        checks["metadata"] = (not lost, "kept " + ", ".join(want_tags) if not lost else f"lost/changed {lost}")
+    if case.dovi is not None:
+        warned = DOVI_WARNING in p.stderr
+        checks["dovi"] = (warned == case.dovi, ("warned" if warned else "no warning") +
+                          (" (expected)" if warned == case.dovi else " (unexpected)"))
+    if case.out_ext:
+        want_fmt = {".mkv": "matroska", ".mp4": "mp4", ".webm": "webm", ".ts": "mpegts"}[case.out_ext]
+        checks["container"] = (want_fmt in fmt.split(","), f"{fmt} for {case.out_ext}")
     return case, checks, elapsed, out
 
 

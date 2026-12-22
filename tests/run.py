@@ -101,13 +101,14 @@ def main():
             return
         print(title)
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, a.j)) as ex:
-            futs = [ex.submit(cases.run_case, c, out_dir) for c in case_list]
+            futs = {ex.submit(cases.run_case, c, out_dir): c for c in case_list}
             for fut in concurrent.futures.as_completed(futs):
                 try:
                     case, checks, el, out = fut.result()
                 except Exception as e:  # noqa: BLE001
                     with lock:
-                        print(f"  ERROR  {e}")
+                        print(f"  ERROR  {futs[fut].id}: {e}")
+                        counts["ERROR"] = counts.get("ERROR", 0) + 1
                         failed = True
                     continue
                 st = cases.status(case, checks)

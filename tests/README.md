@@ -28,7 +28,11 @@ ERROR.
 
 **Sources** (`vctest/sources.py`): synthetic videos built to reproduce real-world structures, such as an
 iPhone-like HEVC with open GOP and B-frames, VFR, Matroska, MPEG-TS, H.264 closed and open GOP, AV1,
-VP9, no audio, and long files. Each frame carries its frame number as a binary band at the top of the
+VP9, a rotated (portrait) video with metadata, audio longer than the video, no audio, and long files.
+Dolby Vision can't be generated with ffmpeg: its path is tested on the HEVC sources with a copy of
+the script patched on the fly to believe the source has Dolby Vision (`cases.DOVI_PATCH`). Nothing
+test-only lives in the script. If the script's detection line changes, those cases report ERROR until
+the patch is updated. Each frame carries its frame number as a binary band at the top of the
 picture, so every output frame can be traced back to its source frame.
 
 **Cut cases** (`vctest/cases.py`): cut points placed relative to each source's real keyframes (on a
@@ -42,7 +46,11 @@ EOF, the `fN` syntax, a range holding no frame...). Checks per case:
 | decode | the output decodes without errors (other than the source's own) |
 | reencode | re-encoded frames (decoded md5 differs from the source's) ≤ head stub + tail stub |
 | timing | frame times match the source's, the container duration isn't short, no "Non-monotonic DTS" |
-| audio | audio starts and ends with the video (±50ms: copied audio starts on a packet boundary) |
+| audio | audio starts and ends with the video (±50ms: copied audio starts on a packet boundary); for an end past the last frame, ends at that end or at the audio's own end if sooner |
+| picture | every frame has the source's size, and the rotation flag is kept |
+| metadata | the source's title and creation date are kept |
+| container | an output with another extension than the input's is written in that container |
+| dovi | (Dolby Vision cases) the "Dolby Vision dropped" warning is printed exactly when a stub is re-encoded |
 
 Statuses:
 

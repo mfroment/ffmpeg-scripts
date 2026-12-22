@@ -51,6 +51,13 @@ RECIPES = {
                           from_="hevc_open.mp4"),
     "hevc_open.ts": dict(desc="hevc_open.mp4 remuxed to MPEG-TS (start_time 1.4s, in-band parameter sets)",
                          from_="hevc_open.mp4"),
+    "hevc_rotated.mp4": dict(
+        desc="hevc_open.mp4 flagged as rotated 90° (portrait phone video), with a title and creation date",
+        from_="hevc_open.mp4", in_args=["-display_rotation", "90"],
+        copy_args=["-metadata", "title=vctest rotated", "-metadata", "creation_time=2020-01-02T03:04:05.000000Z"]),
+    "hevc_longaudio.mp4": dict(
+        desc="as hevc_open.mp4, with audio lasting 3s longer than the video",
+        gen=dict(rate="60", video=HEVC_IPHONE, audio=AAC, adur=DUR + 3), needs=["libx265", "aac"]),
     "hevc_noaudio.mp4": dict(desc="hevc_open.mp4 without audio", from_="hevc_open.mp4", copy_args=["-an"]),
     "h264_closed.mp4": dict(
         desc="H.264 Main profile (the stubs use High: different parameter sets), 3 B-frames, "
@@ -104,7 +111,7 @@ def _generate(name, path, cache):
     if "gen" in r:
         g = r["gen"]
         cmd = ["ffmpeg", "-v", "error", "-y", "-filter_complex", _video_graph(g["rate"], DUR, g.get("vfr", False)),
-               "-f", "lavfi", "-i", f"sine=frequency=440:sample_rate=48000:duration={DUR}",
+               "-f", "lavfi", "-i", f"sine=frequency=440:sample_rate=48000:duration={g.get('adur', DUR)}",
                "-map", "[v]", "-map", "0:a"]
         if g.get("vfr"):
             cmd += ["-fps_mode", "passthrough"]
@@ -117,7 +124,7 @@ def _generate(name, path, cache):
                 f.write(f"file '{os.path.abspath(src)}'\n" * r["repeat"])
             cmd = ["ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", lst, "-c", "copy", tmp]
         else:
-            cmd = ["ffmpeg", "-v", "error", "-y", "-i", src, "-map", "0", "-c", "copy"] + r.get("copy_args", []) + [tmp]
+            cmd = ["ffmpeg", "-v", "error", "-y"] + r.get("in_args", []) + ["-i", src, "-map", "0", "-c", "copy"] + r.get("copy_args", []) + [tmp]
     ffm.ok(cmd)
     os.replace(tmp, path)
 
@@ -150,6 +157,7 @@ class Source:
         d["ids"] = ffm.frame_codes(self.path) if self.generated else ffm.frame_thumbs(self.path)
         d["md5"] = ffm.frame_md5s(self.path)
         d["errors"] = ffm.decode_errors(self.path)
+        d["audio_span"] = ffm.stream_span(self.path, "a:0") if d["has_audio"] else None
         if not (len(d["pts"]) == len(d["ids"]) == len(d["md5"])):
             raise RuntimeError(f"{self.name}: inconsistent frame counts "
                                f"({len(d['pts'])} pts, {len(d['ids'])} ids, {len(d['md5'])} md5)")
@@ -167,6 +175,27 @@ class Source:
         if "errors" not in self.__dict__:  # frame table cached before this field existed
             self.errors = ffm.decode_errors(self.path)
         return self.errors
+
+    def frame_sizes(self):
+        if "sizes" not in self.__dict__:
+            self.sizes = ffm.frame_sizes(self.path)
+        return self.sizes
+
+    def rotation(self):
+        if "rot" not in self.__dict__:
+            self.rot = ffm.rotation(self.path)
+        return self.rot
+
+    def format_tags(self):
+        if "tags" not in self.__dict__:
+            self.tags = ffm.format_info(self.path)[1]
+        return self.tags
+
+    def audio_end(self):
+        """End of the source's audio (raw time), None without audio."""
+        if "audio_span" not in self.__dict__:  # frame table cached before this field existed
+            self.audio_span = ffm.stream_span(self.path, "a:0") if self.has_audio else None
+        return self.audio_span[1] if self.audio_span else None
 
     def keyframes(self):
         """(pts, dts) of keyframe packets, decode order."""
