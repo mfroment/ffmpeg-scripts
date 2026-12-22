@@ -1,0 +1,3 @@
+# Generated test videos, frame tables and cut outputs (tests/run.py)
+tests/.cache/
+__pycache__/

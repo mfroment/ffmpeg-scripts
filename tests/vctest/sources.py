@@ -1,0 +1,195 @@
+"""Test videos: generated on the fly by ffmpeg (nothing binary is committed), cached per ffmpeg version.
+
+Every generated video carries its frame number as a binary code in a band at the top (see ffm.py),
+over a moving testsrc2 picture, plus a sine-tone audio track unless stated otherwise.
+"""
+
+import hashlib
+import os
+import pickle
+import statistics
+
+from . import ffm
+
+DUR = 20  # seconds
+
+# Frame-code band (frame number N, bit i = block i) stacked over a moving test picture.
+def _video_graph(rate, dur, vfr=False):
+    block = ffm.WIDTH // ffm.CODE_BITS
+    g = (f"nullsrc=s={ffm.WIDTH}x{ffm.BAND_H}:r={rate}:d={dur},"
+         f"geq=lum='16+219*mod(floor(N/pow(2,floor(X/{block}))),2)':cb=128:cr=128[band];"
+         f"testsrc2=s={ffm.WIDTH}x{ffm.HEIGHT - ffm.BAND_H}:r={rate}:d={dur}[pic];"
+         f"[band][pic]vstack=inputs=2,format=yuv420p")
+    if vfr:
+        # Drop every 13th frame (from the 6th): irregular gaps, i.e. VFR timestamps.
+        g += ",select='not(eq(mod(n,13),5))'"
+    return g + "[v]"
+
+
+# keyint=57, not 56: x265 codes 5-frame mini-GOPs (4 B + 1 P), and with a multiple of 5 + 1 every
+# keyframe lands on a mini-GOP boundary, leaving no leading frames. 57 makes the B-frames before each
+# CRA keyframe coded after it (RASL), as in iPhone videos.
+# ctu=32 (default 64) makes the source's parameter sets differ from those of the stubs video-cut.sh
+# encodes with x265's defaults, as a camera's always do: the joins must cope with the mismatch.
+X265 = "keyint=57:min-keyint=57:scenecut=0:open-gop=1:bframes=4:ctu=32:log-level=error"
+HEVC_IPHONE = ["-c:v", "libx265", "-preset", "veryfast", "-crf", "26", "-pix_fmt", "yuv420p10le",
+               "-x265-params", X265, "-tag:v", "hvc1", "-video_track_timescale", "19200"]
+AAC = ["-c:a", "aac", "-b:a", "128k"]
+
+# name → recipe. "gen": synthesised; "from": derived from another source by stream copy.
+# "needs": encoders required (the source and its tests are skipped when missing).
+# "xfail": checks expected to fail on this source (known limitations), with the reason.
+RECIPES = {
+    "hevc_open.mp4": dict(
+        desc="iPhone-like: HEVC 10-bit, 4 B-frames, open GOP (CRA + RASL leading frames), 60 fps, "
+             "timescale 19200, AAC (priming packets)",
+        gen=dict(rate="60", video=HEVC_IPHONE, audio=AAC), needs=["libx265", "aac"]),
+    "hevc_open_vfr.mp4": dict(
+        desc="as hevc_open.mp4, with irregular frame gaps (VFR)",
+        gen=dict(rate="60", vfr=True, video=HEVC_IPHONE, audio=AAC), needs=["libx265", "aac"]),
+    "hevc_open.mkv": dict(desc="hevc_open.mp4 remuxed to Matroska (ms timestamps, some DTS N/A)",
+                          from_="hevc_open.mp4"),
+    "hevc_open.ts": dict(desc="hevc_open.mp4 remuxed to MPEG-TS (start_time 1.4s, in-band parameter sets)",
+                         from_="hevc_open.mp4"),
+    "hevc_noaudio.mp4": dict(desc="hevc_open.mp4 without audio", from_="hevc_open.mp4", copy_args=["-an"]),
+    "h264_closed.mp4": dict(
+        desc="H.264 Main profile (the stubs use High: different parameter sets), 3 B-frames, "
+             "closed GOP (IDR keyframes), 29.97 fps, AAC",
+        gen=dict(rate="30000/1001", audio=AAC, video=[
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", "-profile:v", "main",
+            "-x264-params", "keyint=50:min-keyint=50:scenecut=0:bframes=3"]),
+        needs=["libx264", "aac"]),
+    "h264_closed.mkv": dict(desc="h264_closed.mp4 remuxed to Matroska", from_="h264_closed.mp4"),
+    "h264_open.mp4": dict(
+        desc="H.264 open GOP: keyframes after the first are non-IDR recovery-point I-frames",
+        gen=dict(rate="60", audio=AAC, video=[
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
+            "-x264-params", "keyint=50:min-keyint=50:scenecut=0:open-gop=1"]),
+        needs=["libx264", "aac"],
+        xfail={"reencode": "known limitation: H.264 can only be joined at IDR frames, and this source "
+                           "has none after the first frame, so ranges are re-encoded whole "
+                           "(correct output, but not minimal re-encoding)"}),
+    "av1.mp4": dict(
+        desc="AV1 (SVT-AV1), 60 fps, AAC",
+        gen=dict(rate="60", audio=AAC, video=[
+            "-c:v", "libsvtav1", "-preset", "10", "-crf", "35", "-g", "60", "-pix_fmt", "yuv420p",
+            "-svtav1-params", "lp=4"]),
+        needs=["libsvtav1", "aac"]),
+    "vp9.webm": dict(
+        desc="VP9 in WebM, 60 fps, Opus",
+        gen=dict(rate="60", audio=["-c:a", "libopus", "-b:a", "96k"], video=[
+            "-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8", "-g", "60", "-b:v", "1M",
+            "-pix_fmt", "yuv420p"]),
+        needs=["libvpx-vp9", "libopus"]),
+    # Long sources for the performance checks (12 x 20s = 4 min).
+    "long_hevc.mp4": dict(desc="hevc_open.mp4 x 12, joined by stream copy (4 min)", from_="hevc_open.mp4",
+                          repeat=12, perf_only=True),
+    "long_hevc.mkv": dict(desc="long_hevc.mp4 remuxed to Matroska (no packet index: full scans are slow)",
+                          from_="long_hevc.mp4", perf_only=True),
+}
+
+
+def _needs(name):
+    r = RECIPES[name]
+    return r.get("needs", []) + (_needs(r["from_"]) if "from_" in r else [])
+
+
+def missing_encoders(name):
+    return [e for e in _needs(name) if not ffm.has_encoder(e)]
+
+
+def _generate(name, path, cache):
+    r = RECIPES[name]
+    tmp = path + ".part" + os.path.splitext(path)[1]
+    if "gen" in r:
+        g = r["gen"]
+        cmd = ["ffmpeg", "-v", "error", "-y", "-filter_complex", _video_graph(g["rate"], DUR, g.get("vfr", False)),
+               "-f", "lavfi", "-i", f"sine=frequency=440:sample_rate=48000:duration={DUR}",
+               "-map", "[v]", "-map", "0:a"]
+        if g.get("vfr"):
+            cmd += ["-fps_mode", "passthrough"]
+        cmd += g["video"] + g["audio"] + [tmp]
+    else:
+        src = ensure(r["from_"], cache).path
+        if r.get("repeat"):
+            lst = path + ".txt"
+            with open(lst, "w") as f:
+                f.write(f"file '{os.path.abspath(src)}'\n" * r["repeat"])
+            cmd = ["ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", lst, "-c", "copy", tmp]
+        else:
+            cmd = ["ffmpeg", "-v", "error", "-y", "-i", src, "-map", "0", "-c", "copy"] + r.get("copy_args", []) + [tmp]
+    ffm.ok(cmd)
+    os.replace(tmp, path)
+
+
+class Source:
+    """A video under test, with its decoded frame table (computed once, cached)."""
+
+    def __init__(self, name, path, generated, desc="", xfail=None, perf_only=False):
+        self.name, self.path, self.generated = name, path, generated
+        self.desc, self.xfail, self.perf_only = desc, xfail or {}, perf_only
+
+    def load(self, cache_dir):
+        st = os.stat(self.path)
+        key = hashlib.md5(f"{os.path.abspath(self.path)}|{st.st_size}|{st.st_mtime}".encode()).hexdigest()
+        tab = os.path.join(cache_dir, "tables", f"{self.name}.{key}.pkl")
+        if os.path.exists(tab):
+            with open(tab, "rb") as f:
+                self.__dict__.update(pickle.load(f))
+            return self
+        d = {}
+        d["st0"] = ffm.probe_float(self.path, "format=start_time")
+        d["duration"] = ffm.probe_float(self.path, "format=duration")
+        d["codec"] = ffm.probe_value(self.path, "stream=codec_name", "v:0")
+        fr = ffm.probe_value(self.path, "stream=r_frame_rate", "v:0")
+        num, _, den = fr.partition("/")
+        d["fps"] = (int(num), int(den or 1)) if num.isdigit() and int(num) > 0 else None
+        d["has_audio"] = bool(ffm.probe_value(self.path, "stream=codec_name", "a:0"))
+        d["packets"] = ffm.packets(self.path)
+        d["pts"] = ffm.frame_pts(self.path)
+        d["ids"] = ffm.frame_codes(self.path) if self.generated else ffm.frame_thumbs(self.path)
+        d["md5"] = ffm.frame_md5s(self.path)
+        d["errors"] = ffm.decode_errors(self.path)
+        if not (len(d["pts"]) == len(d["ids"]) == len(d["md5"])):
+            raise RuntimeError(f"{self.name}: inconsistent frame counts "
+                               f"({len(d['pts'])} pts, {len(d['ids'])} ids, {len(d['md5'])} md5)")
+        iv = [b - a for a, b in zip(d["pts"], d["pts"][1:])]
+        d["fdur"] = statistics.median(iv) if iv else 1 / 60
+        d["cfr"] = bool(iv) and max(iv) - min(iv) < d["fdur"] * 0.1
+        os.makedirs(os.path.dirname(tab), exist_ok=True)
+        with open(tab, "wb") as f:
+            pickle.dump(d, f)
+        self.__dict__.update(d)
+        return self
+
+    def decode_errors(self):
+        """The source's own decode errors (a cut output may show them too)."""
+        if "errors" not in self.__dict__:  # frame table cached before this field existed
+            self.errors = ffm.decode_errors(self.path)
+        return self.errors
+
+    def keyframes(self):
+        """(pts, dts) of keyframe packets, decode order."""
+        return [(p[0], p[1]) for p in self.packets if p[2]]
+
+    def has_leading_frames(self):
+        """Open GOP: a packet decoded after a (non-first) keyframe but displayed before it."""
+        pk = self.packets
+        for i, p in enumerate(pk):
+            if p[2] and i > 0 and any(q[0] < p[0] - ffm.EPS for q in pk[i + 1:i + 17]):
+                return True
+        return False
+
+
+def ensure(name, cache_dir):
+    """Generate (if not cached) and return the named source."""
+    r = RECIPES[name]
+    os.makedirs(os.path.join(cache_dir, "sources"), exist_ok=True)
+    path = os.path.join(cache_dir, "sources", name)
+    if not os.path.exists(path):
+        _generate(name, path, cache_dir)
+    return Source(name, path, True, r["desc"], r.get("xfail"), r.get("perf_only", False))
+
+
+def external(path):
+    return Source(os.path.basename(path), path, False, "external file (--source)")
