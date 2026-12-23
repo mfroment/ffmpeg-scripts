@@ -58,19 +58,27 @@ DOVI_PATCH = ("\nhas_dovi=0\n", "\nhas_dovi=1\n")
 DOVI_WARNING = "Dolby Vision metadata dropped"
 
 
+_dovi_lock = threading.Lock()
+
+
 def dovi_script(out_dir):
-    """Copy of video-cut.sh with Dolby Vision detection forced on (written atomically: parallel cases)."""
+    """Copy of video-cut.sh with Dolby Vision detection forced on (shared by the cases, run in parallel)."""
     with open(SCRIPT) as f:
         text = f.read()
     old, new = DOVI_PATCH
     if text.count(old) != 1:
         raise RuntimeError(f"can't force Dolby Vision detection: {old.strip()!r} is not exactly once in "
                            "video-cut.sh (update cases.DOVI_PATCH)")
-    path = os.path.join(out_dir, "video-cut.dovi.sh")
-    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}"
-    with open(tmp, "w") as f:
-        f.write(text.replace(old, new))
-    os.replace(tmp, path)
+    path, patched = os.path.join(out_dir, "video-cut.dovi.sh"), text.replace(old, new)
+    # Written once, not per case: on a Windows drive (WSL), a file being replaced is briefly missing, and
+    # a case running in parallel then fails to start it.
+    with _dovi_lock:
+        if os.path.exists(path):
+            with open(path) as f:
+                if f.read() == patched:
+                    return path
+        with open(path, "w") as f:
+            f.write(patched)
     return path
 AUDIO_TOL = 0.05
 SYNC_TOL = 0.005  # stream-copied audio keeps its samples' times: what's left is the step detection's
@@ -241,14 +249,15 @@ def ideal_k1(src, start_abs):
     return next((p[0] for p in src.packets if p[2] and p[0] >= start_abs - ffm.EPS), None)
 
 
-def reencode_bound(src, start_abs, end_abs):
+def reencode_bound(src, start_abs, end_abs, k1=None):
     """Frames that must be re-encoded at most, mirroring the strategy: head [start, K1) + tail [T, end),
     with K1/K2 the first/last keyframe in the range (any keyframe: what an ideal cutter could use),
-    T the earliest display time among packets decoded from K2 on. Everything if no copyable span."""
+    T the earliest display time among packets decoded from K2 on. Everything if no copyable span.
+    k1: the keyframe to copy from, if not the first one in the range."""
     pk, e = src.packets, ffm.EPS
     half = src.fdur / 2
     in_range = [t for t in src.pts if start_abs - e <= t < end_abs - e]
-    k1 = ideal_k1(src, start_abs)
+    k1 = ideal_k1(src, start_abs) if k1 is None else k1
     if end_abs > max(src.pts) + e:
         t_cut = float("inf")
     else:
@@ -261,18 +270,31 @@ def reencode_bound(src, start_abs, end_abs):
 
 
 def _trace(src, out_ids, exp_idx):
-    """Map output frames to source frame indices (presentation order)."""
-    res, guess = [], exp_idx[0] if exp_idx else 0
+    """Map output frames to source frame indices (presentation order). Also returns how many frames were
+    ambiguous: another source frame matched as well as the expected one, which was then assumed."""
+    diff = lambda x, y: sum(abs(p - q) for p, q in zip(x, y))
+    res, guess, ambiguous = [], exp_idx[0] if exp_idx else 0, 0
     for k, oid in enumerate(out_ids):
         lo, hi = max(0, guess - 30), min(len(src.ids), guess + 31)
         if src.generated:
             cands = [i for i in range(lo, hi) if src.ids[i] == oid]
             best = min(cands, key=lambda i: abs(i - guess)) if cands else None
         else:
-            best = min(range(lo, hi), key=lambda i: sum(abs(x - y) for x, y in zip(oid, src.ids[i])))
+            dist = {i: diff(oid, src.ids[i]) for i in range(lo, hi)}
+            best = min(dist, key=dist.get)
+            # Real videos hold runs of (nearly) identical frames (title cards, fades), where the closest
+            # one can be a neighbour of the right one. If the two are that close in the source (under 1 grey
+            # level on average), take the expected frame unless the output is clearly nearer to the other:
+            # by over half of what separates the two (an exact copy of the other is nearer by all of it, so
+            # a duplicate shows however small the motion).
+            if best != guess and guess in dist:
+                apart = diff(src.ids[best], src.ids[guess])
+                if apart <= len(oid) and dist[guess] - dist[best] <= apart / 2:
+                    best = guess
+                    ambiguous += 1
         res.append(best)
         guess = (best if best is not None else guess) + 1
-    return res
+    return res, ambiguous
 
 
 def _describe_mismatch(out_idx, exp_idx):
@@ -398,9 +420,10 @@ def run_case(case, out_dir, timeout=900):
     start_abs, end_abs = case.start_s + src.st0, case.end_s + src.st0
     exp_idx = [i for i, t in enumerate(src.pts) if start_abs - ffm.EPS <= t < end_abs - ffm.EPS]
     out_ids = ffm.frame_codes(out) if src.generated else ffm.frame_thumbs(out)
-    out_idx = _trace(src, out_ids, exp_idx)
+    out_idx, ambiguous = _trace(src, out_ids, exp_idx)
     frames_ok = out_idx == exp_idx
-    checks["frames"] = (frames_ok, f"{len(out_idx)} frames" if frames_ok else _describe_mismatch(out_idx, exp_idx))
+    checks["frames"] = (frames_ok, f"{len(out_idx)} frames" + (f", {ambiguous} visually ambiguous" if ambiguous else "")
+                        if frames_ok else _describe_mismatch(out_idx, exp_idx))
 
     errs = ffm.decode_errors(out, ignore=src.decode_errors())
     checks["decode"] = (not errs, "ok" if not errs else f"{len(errs)} errors, e.g. {errs[0].strip()}")
@@ -418,6 +441,17 @@ def run_case(case, out_dir, timeout=900):
         k1 = ideal_k1(src, start_abs)
         first_kf = next((pk[0] for pk in src.packets if pk[2]), None)
         case.reencode_applicable = bound < total and k1 is not None and abs(k1 - first_kf) > ffm.EPS
+        # Where only some keyframes are non-IDR, the limitation excuses just the cuts whose K1 is one, and
+        # only up to the next IDR keyframe: re-encoding more than that is a failure.
+        if src.non_idr is not None:
+            bad = {src.pts[n] for n in src.non_idr}
+            idr = next((p[0] for p in src.packets if p[2] and p[0] >= start_abs - ffm.EPS
+                        and not any(abs(p[0] - t) <= ffm.EPS for t in bad)), None)
+            case.reencode_applicable &= idr != k1
+            limit = reencode_bound(src, start_abs, end_abs, idr)[0] if idr is not None else total
+            case.reencode_over_limit = n_re > limit
+            if n_re > limit > bound:
+                checks["reencode"] = (False, f"{n_re} re-encoded, over the known limitation's {limit} (of {total})")
     else:
         checks["reencode"] = (None, "skipped (frames differ)")
 
@@ -533,7 +567,7 @@ def status(case, checks):
     """PASS / FAIL / XFAIL (known limitation still there) / XPASS (known limitation gone)."""
     xf = case.src.xfail
     failed = [c for c, (good, _) in checks.items() if good is False]
-    if any(c not in xf for c in failed):
+    if any(c not in xf or (c == "reencode" and getattr(case, "reencode_over_limit", False)) for c in failed):
         return "FAIL"
     if failed:
         return "XFAIL"

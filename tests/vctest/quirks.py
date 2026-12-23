@@ -7,12 +7,13 @@ Quirk probes reproduce, in isolation, each ffmpeg behaviour video-cut.sh works a
   N/A      the probe couldn't run (missing encoder, source lacks the needed structure...)
 
 Canaries check ffmpeg output formats the script parses: OK, or BROKEN (the script needs updating).
+One checks the suite itself: how it recognizes frames on real videos (--source).
 """
 
 import os
 import re
 
-from . import ffm
+from . import cases, ffm
 
 
 class Probe:
@@ -362,3 +363,34 @@ def _(ctx):
         if p.returncode:
             bad.append(codec)
     return not bad, "ok" if not bad else f"no default encoder for: {bad}"
+
+
+@probe("suite-frame-matching", "real videos' frames are recognized by their picture: a duplicated frame must "
+       "show even when little moves, and identical neighbouring frames must not raise a false alarm",
+       "none (checks the suite: cases._trace)", kind="canary")
+def _(ctx):
+    class Src:
+        generated = False
+
+    def picture(x):  # a 4x4 bright square on a dark background, at column x
+        rows = [bytearray([20] * ffm.THUMB_W) for _ in range(ffm.THUMB_H)]
+        for r in rows[10:14]:
+            r[x:x + 4] = bytes([150] * 4)
+        return b"".join(rows)
+
+    src, exp = Src(), list(range(1, 31))
+    src.ids = [picture(x) for x in range(35)]
+    dup = exp[:]
+    dup[10] = dup[9]
+    moving = cases._trace(src, [src.ids[i] for i in exp], exp)
+    duplicated = cases._trace(src, [src.ids[i] for i in dup], exp)
+    # A frame blended across a scene change is neither of the two, so not merely ambiguous.
+    flat = lambda level: bytes([level]) * (ffm.THUMB_W * ffm.THUMB_H)
+    src.ids = [flat(20)] * 11 + [flat(220)] * 24
+    blended = cases._trace(src, [flat(110) if i == 11 else src.ids[i] for i in exp], exp)
+    src.ids = [picture(0)] * 35
+    still = cases._trace(src, src.ids[1:31], exp)
+    bad = [name for name, ok in (("correct frames", moving == (exp, 0)), ("a duplicated frame", duplicated[0] == dup),
+                                 ("a blended frame", blended[0] != exp),
+                                 ("identical frames", still == (exp, 30))) if not ok]
+    return not bad, f"wrong on: {', '.join(bad)}" if bad else "duplicate and blend seen, identical frames accepted and counted"

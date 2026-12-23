@@ -172,7 +172,7 @@ def main():
                 return os.path.join(qdir, name)
 
         for kind, title in (("quirk", "ffmpeg quirks (PRESENT = workaround still needed)"),
-                            ("canary", "Canaries (output formats video-cut.sh parses)")):
+                            ("canary", "Canaries (output formats video-cut.sh parses, the suite's own frame matching)")):
             print(title)
             for p in quirks.PROBES:
                 if p.kind != kind or not match(p.name):

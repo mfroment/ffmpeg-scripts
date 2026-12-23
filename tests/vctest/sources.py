@@ -87,6 +87,21 @@ RECIPES = {
         xfail={"reencode": "known limitation: H.264 can only be joined at IDR frames, and this source "
                            "has none after the first frame, so ranges are re-encoded whole "
                            "(correct output, but not minimal re-encoding)"}),
+    "h264_mixed_opus.mkv": dict(
+        desc="as downloaded web videos: H.264 with IDR keyframes and one stray non-IDR one (the 3rd), "
+             "1 B-frame, 29.97 fps, Opus, Matroska with a cover image",
+        # open-gop makes x264's own keyframes (after keyint=95 frames) non-IDR; the forced ones are IDR, a
+        # quarter of a frame early to be safe from rounding. Keyframes: 0, 80, 175 (non-IDR), 190, 270...
+        # Not keyint=80: the picture order count (mod 16) would be 0 at the stray keyframe, where a join
+        # mostly works by luck. At 175 it's 14 and a join there corrupts the output, as on real videos.
+        gen=dict(rate="30000/1001", audio=["-c:a", "libopus", "-b:a", "96k"], cover=True, video=[
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", "-bf", "1",
+            "-force_key_frames", ",".join(f"{(n - 0.25) * 1001 / 30000:.6f}" for n in (80, 190, 270, 350, 430, 510)),
+            "-forced-idr", "1", "-x264-params", "keyint=95:min-keyint=1:scenecut=0:open-gop=1"]),
+        needs=["libx264", "libopus"], non_idr=[175],
+        xfail={"reencode": "known limitation: H.264 can only be joined at IDR frames: a cut starting right "
+                           "before the non-IDR keyframe re-encodes up to the next one "
+                           "(correct output, but not minimal re-encoding)"}),
     "h264_oneframe.mp4": dict(
         desc="a single H.264 frame at 0, no audio",
         gen=dict(rate="30", frames=1, audio=None, video=["-c:v", "libx264", "-preset", "veryfast"]),
@@ -137,6 +152,10 @@ def _generate(name, path, cache):
             cmd += ["-fps_mode", "passthrough"]
         if g.get("frames"):
             cmd += ["-frames:v", str(g["frames"])]
+        if g.get("cover"):
+            cover = path + ".cover.jpg"
+            ffm.ok(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=160x120", "-frames:v", "1", cover])
+            cmd += ["-attach", cover, "-metadata:s:t", "mimetype=image/jpeg"]
         cmd += g["video"] + (g["audio"] or []) + [tmp]
     else:
         src = ensure(r["from_"], cache).path
@@ -168,9 +187,10 @@ def fingerprint(name):
 class Source:
     """A video under test, with its decoded frame table (computed once, cached)."""
 
-    def __init__(self, name, path, generated, desc="", xfail=None, perf_only=False):
+    def __init__(self, name, path, generated, desc="", xfail=None, perf_only=False, non_idr=None):
         self.name, self.path, self.generated = name, path, generated
         self.desc, self.xfail, self.perf_only = desc, xfail or {}, perf_only
+        self.non_idr = non_idr  # frame numbers of the non-IDR keyframes, where only some are (None: n/a)
 
     def load(self, cache_dir):
         st = os.stat(self.path)
@@ -262,7 +282,8 @@ def ensure(name, cache_dir):
         _generate(name, path, cache_dir)
         with open(fp_file, "w") as f:
             f.write(fp + "\n")
-    return Source(name, path, True, r["desc"], r.get("xfail"), r.get("perf_only", False))
+    return Source(name, path, True, r["desc"], r.get("xfail"), r.get("perf_only", False),
+                  r.get("non_idr"))
 
 
 def external(path):

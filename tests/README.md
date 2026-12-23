@@ -49,7 +49,8 @@ everything). Commit the updated `baseline.json` with any script changes it calle
 
 **Sources** (`vctest/sources.py`): synthetic videos built to reproduce real-world structures, such as an
 iPhone-like HEVC with open GOP and B-frames, VFR, Matroska, MPEG-TS, H.264 closed and open GOP, AV1,
-VP9, a rotated (portrait) video with metadata, audio longer or shorter than the video, no audio, a
+VP9, H.264 + Opus in Matroska with one stray non-IDR keyframe and a cover image (like downloaded web
+videos), a rotated (portrait) video with metadata, audio longer or shorter than the video, no audio, a
 single frame, two frames, and long files.
 Dolby Vision can't be generated with ffmpeg: its path is tested on the HEVC sources with a copy of
 the script patched on the fly to believe the source has Dolby Vision (`cases.DOVI_PATCH`). Nothing
@@ -74,7 +75,7 @@ case:
 | check | passes when |
 |---|---|
 | exit | the script succeeded (or cleanly refused an empty range) |
-| frames | the output holds exactly the source frames displayed in [start, end), in order |
+| frames | the output holds exactly the source frames displayed in [start, end), in order. On real videos (`--source`), frames are recognized by their picture: "N visually ambiguous" counts those a near-identical neighbour matched as well, assumed right |
 | decode | the output decodes without errors (other than the source's own) |
 | reencode | re-encoded frames (decoded md5 differs from the source's) ≤ head stub + tail stub |
 | timing | frame times match the source's, the container duration isn't short, no "Non-monotonic DTS" |
