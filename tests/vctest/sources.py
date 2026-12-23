@@ -1,10 +1,16 @@
 """Test videos: generated on the fly by ffmpeg (nothing binary is committed), cached per ffmpeg version.
 
 Every generated video carries its frame number as a binary code in a band at the top (see ffm.py),
-over a moving testsrc2 picture, plus a sine-tone audio track unless stated otherwise.
+over a moving testsrc2 picture, plus an audio track unless stated otherwise: a tone whose pitch steps
+every half second (TONE), so the audio's position in the source can be read back (ffm.tone_steps).
+
+A cached source is regenerated when its recipe or the generating code changes (fingerprint), and a
+cached frame table when the analysis code changes.
 """
 
 import hashlib
+import inspect
+import json
 import os
 import pickle
 import statistics
@@ -12,6 +18,8 @@ import statistics
 from . import ffm
 
 DUR = 20  # seconds
+# Pitch steps every 0.5s, each a different pitch (300, 340, ... Hz), so a step identifies its time.
+TONE = "0.5*sin(2*PI*(300+40*floor(2*t))*t)"
 
 # Frame-code band (frame number N, bit i = block i) stacked over a moving test picture.
 def _video_graph(rate, dur, vfr=False):
@@ -58,6 +66,9 @@ RECIPES = {
     "hevc_longaudio.mp4": dict(
         desc="as hevc_open.mp4, with audio lasting 3s longer than the video",
         gen=dict(rate="60", video=HEVC_IPHONE, audio=AAC, adur=DUR + 3), needs=["libx265", "aac"]),
+    "hevc_shortaudio.mp4": dict(
+        desc="as hevc_open.mp4, with audio ending at 8s (video: 20s)",
+        gen=dict(rate="60", video=HEVC_IPHONE, audio=AAC, adur=8), needs=["libx265", "aac"]),
     "hevc_noaudio.mp4": dict(desc="hevc_open.mp4 without audio", from_="hevc_open.mp4", copy_args=["-an"]),
     "h264_closed.mp4": dict(
         desc="H.264 Main profile (the stubs use High: different parameter sets), 3 B-frames, "
@@ -76,6 +87,14 @@ RECIPES = {
         xfail={"reencode": "known limitation: H.264 can only be joined at IDR frames, and this source "
                            "has none after the first frame, so ranges are re-encoded whole "
                            "(correct output, but not minimal re-encoding)"}),
+    "h264_oneframe.mp4": dict(
+        desc="a single H.264 frame at 0, no audio",
+        gen=dict(rate="30", frames=1, audio=None, video=["-c:v", "libx264", "-preset", "veryfast"]),
+        needs=["libx264"]),
+    "h264_twoframes.mp4": dict(
+        desc="two H.264 frames, no audio",
+        gen=dict(rate="30", frames=2, audio=None, video=["-c:v", "libx264", "-preset", "veryfast"]),
+        needs=["libx264"]),
     "av1.mp4": dict(
         desc="AV1 (SVT-AV1), 60 fps, AAC",
         gen=dict(rate="60", audio=AAC, video=[
@@ -110,12 +129,15 @@ def _generate(name, path, cache):
     tmp = path + ".part" + os.path.splitext(path)[1]
     if "gen" in r:
         g = r["gen"]
-        cmd = ["ffmpeg", "-v", "error", "-y", "-filter_complex", _video_graph(g["rate"], DUR, g.get("vfr", False)),
-               "-f", "lavfi", "-i", f"sine=frequency=440:sample_rate=48000:duration={g.get('adur', DUR)}",
-               "-map", "[v]", "-map", "0:a"]
+        cmd = ["ffmpeg", "-v", "error", "-y", "-filter_complex", _video_graph(g["rate"], DUR, g.get("vfr", False))]
+        if g["audio"]:
+            cmd += ["-f", "lavfi", "-i", f"aevalsrc=exprs='{TONE}':s=48000:d={g.get('adur', DUR)}", "-map", "0:a"]
+        cmd += ["-map", "[v]"]
         if g.get("vfr"):
             cmd += ["-fps_mode", "passthrough"]
-        cmd += g["video"] + g["audio"] + [tmp]
+        if g.get("frames"):
+            cmd += ["-frames:v", str(g["frames"])]
+        cmd += g["video"] + (g["audio"] or []) + [tmp]
     else:
         src = ensure(r["from_"], cache).path
         if r.get("repeat"):
@@ -129,6 +151,20 @@ def _generate(name, path, cache):
     os.replace(tmp, path)
 
 
+def _code_hash(*objs):
+    return hashlib.md5("".join(inspect.getsource(o) for o in objs).encode()).hexdigest()[:12]
+
+
+def fingerprint(name):
+    """Changes when the source's recipe (or one it derives from) or the generating code changes."""
+    r = RECIPES[name]
+    parts = [json.dumps(r, sort_keys=True, default=str), str(DUR), TONE,
+             _code_hash(_video_graph, _generate), str((ffm.WIDTH, ffm.HEIGHT, ffm.BAND_H, ffm.CODE_BITS))]
+    if "from_" in r:
+        parts.append(fingerprint(r["from_"]))
+    return hashlib.md5("|".join(parts).encode()).hexdigest()[:12]
+
+
 class Source:
     """A video under test, with its decoded frame table (computed once, cached)."""
 
@@ -138,7 +174,10 @@ class Source:
 
     def load(self, cache_dir):
         st = os.stat(self.path)
-        key = hashlib.md5(f"{os.path.abspath(self.path)}|{st.st_size}|{st.st_mtime}".encode()).hexdigest()
+        # Keyed on the file and on the analysis code (this module and ffm.py): a change to either
+        # recomputes the table.
+        key = hashlib.md5(f"{os.path.abspath(self.path)}|{st.st_size}|{st.st_mtime}|"
+                          f"{_code_hash(Source, ffm)}".encode()).hexdigest()
         tab = os.path.join(cache_dir, "tables", f"{self.name}.{key}.pkl")
         if os.path.exists(tab):
             with open(tab, "rb") as f:
@@ -158,11 +197,13 @@ class Source:
         d["md5"] = ffm.frame_md5s(self.path)
         d["errors"] = ffm.decode_errors(self.path)
         d["audio_span"] = ffm.stream_span(self.path, "a:0") if d["has_audio"] else None
+        d["tone"] = ffm.tone_steps(self.path) if d["has_audio"] and self.generated else None
+        d["apkts"] = ffm.audio_packets(self.path) if d["has_audio"] else []
         if not (len(d["pts"]) == len(d["ids"]) == len(d["md5"])):
             raise RuntimeError(f"{self.name}: inconsistent frame counts "
                                f"({len(d['pts'])} pts, {len(d['ids'])} ids, {len(d['md5'])} md5)")
         iv = [b - a for a, b in zip(d["pts"], d["pts"][1:])]
-        d["fdur"] = statistics.median(iv) if iv else 1 / 60
+        d["fdur"] = statistics.median(iv) if iv else (d["fps"][1] / d["fps"][0] if d["fps"] else 1 / 60)
         d["cfr"] = bool(iv) and max(iv) - min(iv) < d["fdur"] * 0.1
         os.makedirs(os.path.dirname(tab), exist_ok=True)
         with open(tab, "wb") as f:
@@ -215,8 +256,12 @@ def ensure(name, cache_dir):
     r = RECIPES[name]
     os.makedirs(os.path.join(cache_dir, "sources"), exist_ok=True)
     path = os.path.join(cache_dir, "sources", name)
-    if not os.path.exists(path):
+    fp_file, fp = path + ".recipe", fingerprint(name)
+    stale = not os.path.exists(fp_file) or open(fp_file).read().strip() != fp
+    if not os.path.exists(path) or stale:
         _generate(name, path, cache_dir)
+        with open(fp_file, "w") as f:
+            f.write(fp + "\n")
     return Source(name, path, True, r["desc"], r.get("xfail"), r.get("perf_only", False))
 
 

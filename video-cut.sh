@@ -18,7 +18,11 @@
 #   fN         frame number, 0-indexed (e.g. f120). Note: for CFR videos only
 # The output holds the frames displayed in [start, end): the frame at <end> is excluded. An end past
 # the end of the video keeps the video to its last frame, and the audio to <end> or to its own end,
-# whichever comes first (so an end past both keeps the natural ending).
+# whichever comes first (so an end past both keeps the natural ending). Audio that ends before the
+# cut starts gives an output without audio (with a note).
+#
+# The output is refused if it is the input (also through a symlink or a hard link). An existing
+# output is replaced only once the cut has succeeded.
 #
 # Kept: the first video and the first audio track, the file's metadata (creation date, location...),
 # the rotation flag. Dropped: other tracks, subtitles, attachments (see the note above the cutting
@@ -34,6 +38,9 @@
 # Requires bash 4+, ffmpeg/ffprobe (written against 8.0), bc, awk.
 
 die() { echo "Error: $*" >&2; exit 1; }
+for cmd in ffmpeg ffprobe bc awk; do
+    command -v "$cmd" >/dev/null || die "'$cmd' is required but not installed."
+done
 
 if [ "$#" -lt 3 ] || [ "$#" -gt 4 ]; then
     echo "Usage: $0 start_time end_time input [output]"
@@ -52,7 +59,9 @@ if [ "$#" -eq 4 ]; then
 else
     output_file="${input_file%.*}_cut.${ext}"
 fi
-[ "$(realpath -m -- "$output_file")" = "$(realpath -m -- "$input_file")" ] && die "output would overwrite the input."
+# -ef: same file (device + inode), whatever the path: also catches symlinks and hard links to the input.
+[ "$output_file" -ef "$input_file" ] && die "output would overwrite the input."
+[ -d "$output_file" ] && die "output '$output_file' is a directory."
 
 # Ensure bc output always has a leading zero before the decimal point.
 # bc outputs ".333" for values < 1; ffmpeg 6.x rejects that format.
@@ -243,14 +252,17 @@ probe_packets() {
 # So stop widening once the side(s) of t the search depends on ($3: "after" = forward only,
 # "before" = both, as those need a packet after t too) are already covered up to the file's ends:
 # e.g. "no keyframe after a start in the last GOP" must not trigger a full scan.
+# The awk program gets eof=1 when the window reaches the end of the file: a "before t" search then
+# can't require a packet after t (there is none after the last frame).
 probe_around() {
-    local t=$1 prog=$2 dir=$3 out w from to
+    local t=$1 prog=$2 dir=$3 out w from to eof
     for w in 60 600 ""; do
         if [ -n "$w" ]; then
             from=$(add "$t - $w") to=$(add "$t + $w")
-            out=$(probe_packets "$from" "$to" | awk -v t="$t" -v e="$eps" "$prog")
+            eof=0; [ -n "$dur_abs" ] && ! lt "$to" "$dur_abs" && eof=1
+            out=$(probe_packets "$from" "$to" | awk -v t="$t" -v e="$eps" -v eof="$eof" "$prog")
         else
-            out=$(probe_packets | awk -v t="$t" -v e="$eps" "$prog")
+            out=$(probe_packets | awk -v t="$t" -v e="$eps" -v eof=1 "$prog")
         fi
         [ -n "$out" ] && { echo "$out"; return; }
         [ -n "$w" ] && [ -n "$dur_abs" ] || continue
@@ -262,14 +274,11 @@ probe_around() {
 
 # awk programs over probe_packets output ($1 pts, $2 dts, $3 flags; t = target time, e = eps).
 # "Before t" searches require a packet displayed after t, proving the window really covers t
-# (otherwise a later keyframe could be missed and the window should be widened).
+# (otherwise a later keyframe could be missed and the window should be widened), or a window reaching
+# the end of the file (eof): e.g. an end on the last frame, or a start on it.
 # Last keyframe displayed at/before t: "pts dts"
 AWK_KF_AT_OR_BEFORE='$3 ~ /K/ && $1 <= t + e { p = $1; d = $2 } $1 > t + e { seen = 1 }
-    END { if (p != "" && seen) print p, d }'
-# Keyframes displayed at/before t, latest first: "pts dts" lines. Capped at 20 candidates (only
-# H.264 open-GOP sources need more than the first, see is_splice_point).
-AWK_KFS_AT_OR_BEFORE='$3 ~ /K/ && $1 <= t + e { p[n++] = $1 " " $2 } $1 > t + e { seen = 1 }
-    END { if (seen) for (i = n - 1; i >= 0 && i >= n - 20; i--) print p[i] }'
+    END { if (p != "" && (seen || eof)) print p, d }'
 # Keyframes displayed at/after t, earliest first (max 20): "pts dts" lines
 AWK_KFS_AT_OR_AFTER='$3 ~ /K/ && $1 >= t - e { print $1, $2; if (++n >= 20) exit }'
 # Number of frames displayed in [t, u)
@@ -278,8 +287,8 @@ AWK_COUNT_IN='$1 >= t - e && $1 < u - e { n++ } END { print n + 0 }'
 # decode order. Leading frames follow their keyframe closely in decode order: 64 packets is ample.
 AWK_T_FROM_KF='$3 ~ /K/ && $1 >= t - e && $1 <= t + e { on = 1; m = $1 } on && $1 < m { m = $1 }
     on && ++n > 64 { exit } END { if (on) print m }'
-# Last display time in the window
-AWK_LAST_PTS='$1 > m { m = $1 } END { if (m != "") print m }'
+# Last display time in the window (m == "": an unset m compares as 0, which would skip a lone frame at 0)
+AWK_LAST_PTS='m == "" || $1 > m { m = $1 } END { if (m != "") print m }'
 # First display time at/after t (packets are in decode order: take the minimum)
 AWK_FIRST_AT_OR_AFTER='$1 >= t - e && (m == "" || $1 < m) { m = $1 } END { if (m != "") print m }'
 
@@ -396,9 +405,9 @@ last_t=$end_abs; [ -n "$dur_abs" ] && lt "$dur_abs" "$end_abs" && last_t=$dur_ab
 last_pts=$(probe_around "$last_t" "$AWK_LAST_PTS" before)
 if [ -z "$last_pts" ]; then
     die "could not read video packets from '$input_file'."
-elif ! lt "$start_abs" "$last_pts" && [ -z "$k1_pts" ]; then
+elif lt "$(add "$last_pts + $eps")" "$start_abs"; then
     die "start time ($start_arg) is past the last video frame."
-elif lt "$last_pts" "$end_abs"; then
+elif lt "$(add "$last_pts + $eps")" "$end_abs"; then
     end_is_eof=1    # end is past the last frame: copy through to EOF, no tail stub
 else
     # Any keyframe will do for K2 (no is_splice_point): the copy ends before it, and the tail stub
@@ -436,16 +445,18 @@ if [ "$use_copy" -eq 0 ]; then
     warn_dovi
     reencode "$start_abs" "$end_abs" "$temp_video" "$dovi_bsf"
 else
-    parts=()
-    # A stub is made only if frames are displayed in its range: e.g. mkv's first frame can sit at
-    # 0.044s, so "start 0" vs K1 = 0.044 would otherwise give an empty head file, which breaks the concat.
+    parts=() part_durs=()
+    # A stub is made only if frames are displayed in its range, as counted from the packets: e.g. mkv's
+    # first frame can sit at 0.044s, so "start 0" vs K1 = 0.044 would otherwise give an empty head file,
+    # which breaks the concat. (No time margin instead of the count: an end 5ms after K2 must still
+    # keep the frame K2.)
     need_head=0 need_tail=0
-    if lt "$(add "$start_abs + $half_frame")" "$k1_pts"; then
+    if lt "$(add "$start_abs + $eps")" "$k1_pts"; then
         n=$(probe_packets "$(add "$start_abs - 1")" "$(add "$k1_pts + 1")" |
             awk -v t="$start_abs" -v u="$k1_pts" -v e="$eps" "$AWK_COUNT_IN")
         [ "$n" -gt 0 ] && need_head=1
     fi
-    if [ "$end_is_eof" -eq 0 ] && lt "$(add "$tail_from + $half_frame")" "$end_abs"; then
+    if [ "$end_is_eof" -eq 0 ] && lt "$(add "$tail_from + $eps")" "$end_abs"; then
         n=$(probe_packets "$(add "$tail_from - 1")" "$(add "$end_abs + 1")" |
             awk -v t="$tail_from" -v u="$end_abs" -v e="$eps" "$AWK_COUNT_IN")
         [ "$n" -gt 0 ] && need_tail=1
@@ -469,7 +480,7 @@ else
         delay=$(add "$k1_pts - $k1_dts")
         lt 0 "$delay" && head_bsf+="${head_bsf:+,}setts=dts=DTS-round($delay/TB)"
         reencode "$start_abs" "$k1_pts" "$temp_head" "$head_bsf"
-        parts+=("$temp_head")
+        parts+=("$temp_head") part_durs+=("$(add "$k1_pts - $first_abs")")
     fi
 
     # Middle: fast seek to K1's DTS (+eps, as in reencode); with -copyts the bitstream filters see raw
@@ -498,7 +509,7 @@ else
     ffmpeg -y -ss "$(pos "$(add "$k1_dts + $eps")")" "${to_opts[@]}" -copyts -i "$input_file" -map 0:v:0 \
         -c:v copy -bsf:v "noise=drop=$drop,setts=pts=PTS-STARTPTS:dts=$mid_dts$mid_bsf" \
         "${mid_tag_opts[@]}" "${mid_mux_opts[@]}" -an "$temp_mid" || die "stream-copying the middle part failed."
-    parts+=("$temp_mid")
+    parts+=("$temp_mid") part_durs+=("$(add "$tail_from - $k1_pts")")
 
     [ "$need_tail" -eq 1 ] && { reencode "$tail_from" "$end_abs" "$temp_tail" "$stub_bsf"; parts+=("$temp_tail"); }
 
@@ -507,7 +518,14 @@ else
     else
         temp_video="$tmpdir/video.$part_ext"
         # Bare file names: the concat demuxer resolves them relative to the list's directory.
-        for p in "${parts[@]}"; do echo "file '$(basename -- "$p")'"; done > "$temp_list"
+        # Each part's duration is given: the concat demuxer starts the next part there. Otherwise it
+        # takes the part's last frame + one frame duration, which is short when the next frame comes
+        # later than that (VFR: a dropped frame just before the join), shifting all later frames early.
+        # (The last part's duration doesn't matter: nothing follows it.)
+        for i in "${!parts[@]}"; do
+            echo "file '$(basename -- "${parts[i]}")'"
+            [ "$i" -lt $((${#parts[@]} - 1)) ] && echo "duration ${part_durs[i]}"
+        done > "$temp_list"
         ffmpeg -y -f concat -safe 0 -i "$temp_list" -c copy "${mid_tag_opts[@]}" "$temp_video" ||
             die "joining the parts failed."
     fi
@@ -524,20 +542,57 @@ if [ "$has_audio" -eq 1 ]; then
         audio_end_abs=$(probe_around "$end_abs" "$AWK_FIRST_AT_OR_AFTER" after)
     fi
     [ -n "$audio_end_abs" ] || die "could not locate the cut's frames."
-    audio_start=$(pos "$first_abs")
-    audio_duration=$(add "$audio_end_abs - $first_abs")
-    # Stream copy: starts on the first audio packet at/after audio_start, so the offset is under one
-    # audio frame (e.g. 21ms for AAC). Positions, not raw timestamps: ffmpeg handles start_time here.
+    # Stream copy: starts on an audio packet boundary, the first packet at/after the first frame (A),
+    # up to one audio frame later (e.g. 21ms for AAC). The output would place A at 0, with the first
+    # frame: audio early by that much. So A is located first, the copy starts exactly on it (seek to
+    # just before it: a seek exactly on it could drop it to rounding), and the final mux delays the
+    # audio by A - first frame. A window of 10s after the first frame: if no audio packet starts there
+    # (audio starting late), the copy starts at the first frame as before, without the delay.
+    # (-F',': ffprobe adds a field for packets with side data, e.g. MPEG-TS: "1.582667,".)
+    audio_first=$(ffprobe -v error -select_streams a:0 \
+        -read_intervals "$(add "$first_abs - 1")%$(add "$first_abs + 10")" \
+        -show_entries packet=pts_time -of csv=p=0 "$input_file" |
+        awk -F',' -v t="$first_abs" -v e="$eps" '$1 != "N/A" && $1 >= t - e && (m == "" || $1 < m) { m = $1 }
+            END { if (m != "") print m }')
+    audio_delay=0 audio_from=$first_abs
+    if [ -n "$audio_first" ]; then
+        # Always seek to A, even when A is within eps *before* the first frame: a seek to the first
+        # frame would drop A, and the next packet would then play a whole packet early. (No negative
+        # delay in that case: under eps, inaudible.)
+        audio_from=$(add "$audio_first - $eps")
+        lt "$first_abs" "$audio_first" && audio_delay=$(add "$audio_first - $first_abs")
+    fi
+    audio_start=$(pos "$audio_from")
+    # Up to end - eps: a packet starting within eps of the end counts as at it, so it's left out. Counted
+    # from the actual seek position (pos clamps it at 0), else a cut from 0 would last eps too long.
+    audio_duration=$(add "$audio_end_abs - $eps - $st0 - $audio_start")
+    # No audio packet starts within the cut (shorter than one audio packet, e.g. a 1-frame cut at 60fps
+    # vs 21ms AAC packets): there is nothing to copy.
+    if ! lt "$eps" "$audio_duration"; then
+        echo "Note: the cut is shorter than one audio packet: the output has no audio." >&2
+        has_audio=0
+    fi
+fi
+if [ "$has_audio" -eq 1 ]; then
+    # Positions, not raw timestamps: ffmpeg handles start_time here.
     # Hybrid seek, as fast as an input seek: input pre-seek to 5s before, then an output seek over the
-    # remaining 5s (audio packets are all keyframes). At 0 there is no output seek at all: it compares
-    # DTS, and would drop the encoder-priming packets, which have negative timestamps (AAC: 2 packets,
-    # marked to be skipped).
+    # remaining 5s (audio packets are all keyframes). At 0 there is no seek at all, neither output nor
+    # input: both go by DTS, and would drop the encoder-priming packets, which have negative timestamps
+    # (AAC: 1-2 packets, marked to be skipped). For the input seek, that happens in mp4 when no video
+    # packet has a negative DTS (no B-frames).
     audio_seek=$(add "$audio_start - 5"); lt "$audio_seek" 0 && audio_seek=0
     audio_ss=$(add "$audio_start - $audio_seek")
     ss_opts=(); lt 0 "$audio_ss" && ss_opts=(-ss "$audio_ss")
-    ffmpeg -y -ss "$audio_seek" -i "$input_file" -map 0:a:0 "${ss_opts[@]}" -t "$audio_duration" \
+    in_ss_opts=(); lt 0 "$audio_seek" && in_ss_opts=(-ss "$audio_seek")
+    ffmpeg -y "${in_ss_opts[@]}" -i "$input_file" -map 0:a:0 "${ss_opts[@]}" -t "$audio_duration" \
         -vn -c:a copy "$temp_audio" || die "cutting the audio failed."
-
+    # Audio that ends before the cut starts: ffmpeg still succeeds, but writes a file with no packet
+    # (mp4: no stream at all; mkv: a broken file), which the final mux can't use. Check one packet.
+    if [ -z "$(ffprobe -v error -select_streams a:0 -read_intervals %+#1 -show_entries packet=pts_time \
+            -of csv=p=0 "$temp_audio" 2>/dev/null)" ]; then
+        echo "Note: the audio ends before the cut starts: the output has no audio." >&2
+        has_audio=0
+    fi
 fi
 
 # Final mux, always (a remux: cheap), so that:
@@ -545,8 +600,12 @@ fi
 #   files (the source is opened for that only: nothing is read from its streams); chapters are
 #   dropped, as their times would not match the cut;
 # - the output is written in the output's container, even if its extension differs from the input's.
+# Written to a temp file (same directory, same extension: it picks the container), then moved into
+# place: a failed or interrupted run leaves an existing output untouched.
 audio_in=() audio_map=()
-[ "$has_audio" -eq 1 ] && audio_in=(-i "$temp_audio") audio_map=(-map 1:a:0)
+[ "$has_audio" -eq 1 ] && audio_in=(-itsoffset "$audio_delay" -i "$temp_audio") audio_map=(-map 1:a:0)
+temp_out="$tmpdir/out.${output_file##*.}"
 ffmpeg -y -i "$temp_video" "${audio_in[@]}" -i "$input_file" -map 0:v:0 "${audio_map[@]}" -c copy \
-    -map_metadata "$((has_audio + 1))" -map_chapters -1 "${tag_opts[@]}" "$output_file" ||
+    -map_metadata "$((has_audio + 1))" -map_chapters -1 "${tag_opts[@]}" "$temp_out" ||
     die "writing '$output_file' failed."
+mv -f -- "$temp_out" "$output_file" || die "writing '$output_file' failed."

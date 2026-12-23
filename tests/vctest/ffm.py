@@ -165,3 +165,63 @@ def decode_errors(path, ignore=()):
     skip = {_norm_err(l) for l in ignore}
     return [l for l in p.stderr.splitlines()
             if l.strip() and "non monotonically" not in l and _norm_err(l) not in skip]
+
+
+MIN_RUN = 0.015  # s: a steady pitch shorter than this is codec ringing, not a step
+
+
+def tone_steps(path, select="a:0"):
+    """Pitch steps of the generated test tone (sources.TONE: 300 + 40k Hz from t = k/2 s): list of
+    (time, k), one per run of a steady pitch, time = the run's start in the file's timeline. Read from
+    the zero crossings of the decoded audio (sample-accurate, stdlib only). Runs shorter than 4
+    MIN_RUN are ignored (codec ringing at the steps). [] if no audio."""
+    import array
+    # First decoded frame's time (a few packets: AAC priming packets decode to no frame).
+    info = json.loads(run(["ffprobe", "-v", "error", "-select_streams", select, "-read_intervals", "%+#8",
+                           "-show_frames", "-show_entries", "frame=pts_time,best_effort_timestamp_time:stream=sample_rate",
+                           "-of", "json", path]).stdout or "{}")
+    frames, streams = info.get("frames", []), info.get("streams", [])
+    if not frames or not streams:
+        return []
+    t0 = float(frames[0].get("pts_time", frames[0].get("best_effort_timestamp_time", 0)))
+    sr = int(streams[0]["sample_rate"])
+    raw = run(["ffmpeg", "-v", "error", "-i", path, "-map", f"0:{select}", "-ac", "1", "-f", "s16le", "-"],
+              text=False).stdout
+    s = array.array("h")
+    s.frombytes(raw[:len(raw) // 2 * 2])
+    cross = []
+    for i in range(1, len(s)):
+        a, b = s[i - 1], s[i]
+        if (a < 0 <= b) or (a >= 0 > b):
+            cross.append((i - 1 + a / (a - b)) / sr if a != b else i / sr)
+    runs = []  # [start, k, count, end]
+    for c0, c1 in zip(cross, cross[1:]):
+        if c1 - c0 < 1e-7:  # a sample exactly at 0 counts as two crossings at the same time
+            continue
+        f = 1 / (2 * (c1 - c0))
+        k = round((f - 300) / 40)
+        if k < 0 or abs(f - (300 + 40 * k)) > 12:
+            k = None
+        if runs and runs[-1][1] == k:
+            runs[-1][2] += 1
+            runs[-1][3] = c1
+        else:
+            runs.append([c0, k, 1, c1])
+    steps = []
+    for start, k, n, end in runs:
+        if k is not None and end - start >= MIN_RUN and (not steps or steps[-1][1] != k):
+            steps.append((t0 + start, k))
+    return steps
+
+
+def audio_packets(path, select="a:0"):
+    """Audio packet times in file order, with whether ffprobe's CSV line for it has an extra field
+    (packets with side data, e.g. in MPEG-TS: "1.582667,"; video-cut.sh's parsing must cope)."""
+    out = run(["ffprobe", "-v", "error", "-select_streams", select, "-show_entries", "packet=pts_time",
+               "-of", "csv=p=0", path]).stdout
+    res = []
+    for line in out.splitlines():
+        f = line.split(",")
+        if f[0] and f[0] != "N/A":
+            res.append((float(f[0]), len(f) > 1))
+    return res

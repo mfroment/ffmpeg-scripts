@@ -66,6 +66,7 @@ def main():
     match = (lambda name: a.filter in name) if a.filter else (lambda name: True)
     report = {"ffmpeg": ver, "date": time.strftime("%Y-%m-%d %H:%M"), "cases": [], "quirks": [], "perf": []}
     failed = False
+    skipped = []  # sources skipped (missing encoder): coverage incomplete
 
     # ---- Sources ----
     wanted = set()
@@ -83,6 +84,7 @@ def main():
         miss = sources.missing_encoders(name)
         if miss:
             print(f"  SKIP  {name}: missing encoder(s) {', '.join(miss)}")
+            skipped.append(name)
             continue
         t0 = time.time()
         try:
@@ -110,12 +112,12 @@ def main():
     lock = threading.Lock()
     counts = {}
 
-    def run_cases(case_list, title, key):
+    def run_cases(case_list, title, key, workers=None):
         nonlocal failed
         if not case_list:
             return
         print(title)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, a.j)) as ex:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers or max(1, a.j)) as ex:
             futs = {ex.submit(cases.run_case, c, out_dir): c for c in case_list}
             for fut in concurrent.futures.as_completed(futs):
                 try:
@@ -143,12 +145,18 @@ def main():
                                     "seconds": round(el, 2), "checks": {c: [g, d] for c, (g, d) in checks.items()}})
                 if not a.keep and st in ("PASS", "XFAIL"):
                     for f in (out, out + ".log"):
-                        if os.path.exists(f):
+                        if os.path.isdir(f):  # (the output-is-a-directory case)
+                            shutil.rmtree(f)
+                        elif os.path.exists(f):
                             os.remove(f)
         print()
 
     if "cases" in suites:
         cl = [c for s in list(srcs.values()) + ext if not s.perf_only for c in cases.make_cases(s) if match(c.id)]
+        for s in list(srcs.values()) + ext:
+            if getattr(s, "reduced", False):
+                print(f"Note: {s.name} has fewer than 7 keyframes: only the cases that don't depend on "
+                      "keyframes run on it.")
         run_cases(cl, "Cut cases", "cases")
 
     # ---- Quirk probes / canaries ----
@@ -195,7 +203,15 @@ def main():
     if "perf" in suites:
         longs = [s for s in srcs.values() if s.perf_only]
         run_cases([c for s in longs for c in perf.make_cases(s) if match(c.id)],
-                  "Performance: cuts on long files", "perf")
+                  "Performance: cuts on long files", "perf", workers=1)
+        print("Performance: cost independent of the cut's position")
+        for name, good, detail in perf.timing_checks(report["perf"]):
+            st = "PASS" if good else "FAIL"
+            failed |= not good
+            counts[st] = counts.get(st, 0) + 1
+            print(f"  {st:6s} {name}: {detail}")
+            report["perf"].append({"check": name, "status": st, "detail": detail})
+        print()
         print("Performance: no whole-file packet scans")
         for s in longs:
             for name, good, detail in perf.scan_checks(s, out_dir):
@@ -208,7 +224,9 @@ def main():
                 report["perf"].append({"check": name, "status": st, "detail": detail})
         print()
 
-    with open(os.path.join(cache, "report.json"), "w") as f:
+    # A partial run doesn't overwrite the last full run's report.
+    report_path = os.path.join(cache, "report-partial.json" if partial else "report.json")
+    with open(report_path, "w") as f:
         json.dump(report, f, indent=1)
 
     diffs = baseline.differences(base, report, partial)
@@ -218,12 +236,16 @@ def main():
             print(f"  {line}")
         print()
     print("Summary: " + ", ".join(f"{n} {k}" for k, n in sorted(counts.items())))
-    print(f"Report: {os.path.join(cache, 'report.json')}")
+    print(f"Report: {report_path}")
+    if skipped:
+        print(f"Incomplete: {len(skipped)} source(s) skipped (missing encoders): {', '.join(skipped)}")
     for line in notes if attention else []:
         print(f"ATTENTION: {line}")
     if a.set_baseline:
-        if failed:
-            print("Baseline NOT updated: something failed.")
+        if failed or skipped:
+            print("Baseline NOT updated: " + ("something failed." if failed else
+                                               "sources were skipped (install the missing encoders)."))
+            return 1
         else:
             baseline.save(report)
             print(f"Baseline updated: {baseline.PATH}")

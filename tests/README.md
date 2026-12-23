@@ -5,8 +5,9 @@ tracks which ffmpeg quirks the script works around, so the workarounds can be dr
 ffmpeg fixes them.
 
 No video files are committed. The test videos are generated with ffmpeg on first run and cached in
-`tests/.cache/<ffmpeg version>/` (gitignored), next to their decoded frame tables and the run's
-`report.json`.
+`tests/.cache/<ffmpeg version>/` (gitignored), next to their decoded frame tables and the last full
+run's `report.json` (a partial run writes `report-partial.json`). A cached video is regenerated when
+its recipe or the generating code changes, and a frame table when the analysis code changes.
 
 ## Running
 
@@ -24,7 +25,7 @@ python3 tests/run.py --set-baseline   # full run, recorded as the validated base
 Requires Python 3, bash, bc, and ffmpeg/ffprobe with libx265, libx264, libsvtav1, libvpx-vp9, aac and
 libopus. A source whose encoder is missing is skipped.
 
-Exit status: 1 if anything is FAIL, BROKEN or ERROR; otherwise 2 if ffmpeg isn't the validated major
+Exit status: 1 if anything is FAIL, BROKEN or ERROR (or `--set-baseline` was refused); otherwise 2 if ffmpeg isn't the validated major
 version (see below); otherwise 0.
 
 ## The validated baseline
@@ -40,23 +41,35 @@ the status of every case, quirk and perf check it gave. Every run:
   `PASS → FAIL`), and, on a full run, cases that appeared or disappeared (the generated sources depend
   on the ffmpeg that makes them, so a new version can add or drop a few cases).
 
-After reviewing a full run on a new ffmpeg, `--set-baseline` records it (refused on a partial run or
-when something failed). Commit the updated `baseline.json` with any script changes it called for.
+After reviewing a full run on a new ffmpeg, `--set-baseline` records it (refused on a partial run,
+when something failed, or when a source was skipped for a missing encoder: the baseline must cover
+everything). Commit the updated `baseline.json` with any script changes it called for.
 
 ## What it checks
 
 **Sources** (`vctest/sources.py`): synthetic videos built to reproduce real-world structures, such as an
 iPhone-like HEVC with open GOP and B-frames, VFR, Matroska, MPEG-TS, H.264 closed and open GOP, AV1,
-VP9, a rotated (portrait) video with metadata, audio longer than the video, no audio, and long files.
+VP9, a rotated (portrait) video with metadata, audio longer or shorter than the video, no audio, a
+single frame, two frames, and long files.
 Dolby Vision can't be generated with ffmpeg: its path is tested on the HEVC sources with a copy of
 the script patched on the fly to believe the source has Dolby Vision (`cases.DOVI_PATCH`). Nothing
 test-only lives in the script. If the script's detection line changes, those cases report ERROR until
 the patch is updated. Each frame carries its frame number as a binary band at the top of the
-picture, so every output frame can be traced back to its source frame.
+picture, so every output frame can be traced back to its source frame. The audio is a tone whose
+pitch steps every half second, each step a different pitch, so the audio's position can be read back
+too.
 
 **Cut cases** (`vctest/cases.py`): cut points placed relative to each source's real keyframes (on a
-keyframe, in the seek "blind spot" before one, mid-GOP, one frame around, within one GOP, end past
-EOF, the `fN` syntax, a range holding no frame...). Checks per case:
+keyframe, a few ms before or after one, in the seek "blind spot" before one, mid-GOP, one frame
+around, within one GOP, end past EOF, the first and last frames, an end on or just after the last
+frame from early on (most of the file must still be copied), the `fN` syntax, a range holding no
+frame, across or after the end of the audio, a cut shorter than one audio packet, an audio packet
+starting a hair before the first frame or at the end, an MPEG-TS audio packet with side data...). A source with too few keyframes for those (a short
+external video) still gets the cases that don't depend on keyframes, with a note. Also on one source:
+arguments the script must refuse (invalid time, inverted range, an output that is a directory or is
+the input, also through a symlink or a hard link: the input must stay intact), and a cut whose final
+write fails (an existing output must stay byte-identical, the temp directory removed). Checks per
+case:
 
 | check | passes when |
 |---|---|
@@ -65,7 +78,8 @@ EOF, the `fN` syntax, a range holding no frame...). Checks per case:
 | decode | the output decodes without errors (other than the source's own) |
 | reencode | re-encoded frames (decoded md5 differs from the source's) ≤ head stub + tail stub |
 | timing | frame times match the source's, the container duration isn't short, no "Non-monotonic DTS" |
-| audio | audio starts and ends with the video (±50ms: copied audio starts on a packet boundary); for an end past the last frame, ends at that end or at the audio's own end if sooner |
+| audio | audio starts and ends with the video (±50ms: copied audio starts on a packet boundary), or ends with the source's audio if sooner; for an end past the last frame, ends at that end or at the audio's own end if sooner; no audio track exactly when no source audio packet starts within the cut (audio ended, or a cut shorter than one packet). The number of audio packets is exactly the source's within the cut |
+| sync | (generated sources) the tone's pitch steps fall where they did relative to the video (±5ms), none missing: the audio is the right part of the source's. Shown as `--` (not measurable) for cuts holding no step |
 | picture | every frame has the source's size, and the rotation flag is kept |
 | metadata | the source's title and creation date are kept |
 | container | an output with another extension than the input's is written in that container |
@@ -91,7 +105,11 @@ script works around, and names the workaround.
 encoder names). OK, or **BROKEN**: the script's parsing needs updating.
 
 **Performance** (`vctest/perf.py`): cuts near the start, middle and end of long files must cost about
-the same, and must never scan the whole file (counted by tracing the script with `bash -x`).
+the same (the slowest at most twice the fastest; run one at a time), cuts of everything but the last
+frame and of the last frame only must copy, not re-encode, and no cut may read the whole file (any
+ffprobe packet or frame read without `-read_intervals`) or re-encode from more than 60s before its
+own start (both found by tracing the script with `bash -x`). On the 4-minute test files the timing
+check only catches gross regressions; the two trace checks are the real guard for multi-hour files.
 
 ## Moving to a new ffmpeg
 
